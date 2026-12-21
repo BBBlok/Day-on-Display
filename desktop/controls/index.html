@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day on Display</title>
+  <link rel="stylesheet" href="panel.css">
+  <script src="panel.js" defer></script>
+</head>
+<body>
+  <main class="settings" data-label="controls" aria-label="Управление обоями">
+    <section class="wallpaper">
+      <div>
+        <div class="label" data-text="wallpaper">Состояние обоев</div>
+        <strong class="indicator" id="wallpaper" data-tone="wait" aria-live="polite">Запускаются</strong>
+        <p id="wallpaper-detail" class="label wallpaper-detail" aria-live="polite" hidden></p>
+      </div>
+      <button type="button" id="pause" disabled>Приостановить</button>
+    </section>
+    <section class="toggles" data-label="toggles" aria-label="Настройки запуска и паузы">
+      <label class="setting">
+        <span class="glyph" aria-hidden="true">&#xE740;</span>
+        <span><strong data-text="autoPause">Автоматическая пауза</strong><small id="auto-pause-hint" data-text="pauseHint">При полноэкранном приложении</small></span>
+        <input id="auto-pause" type="checkbox" role="switch" data-label="autoPause" aria-label="Автоматическая пауза" aria-describedby="auto-pause-hint" disabled>
+      </label>
+      <div class="autostart" id="autostart-row" hidden>
+        <label class="setting">
+          <span class="glyph" aria-hidden="true">&#xE7E8;</span>
+          <span><strong data-text="autostart">Автозапуск</strong><small id="autostart-hint" data-text="startHint">При входе в Windows</small></span>
+          <input id="autostart" type="checkbox" role="switch" data-label="autostart" aria-label="Автозапуск" aria-describedby="autostart-hint" disabled>
+        </label>
+        <span id="autostart-progress" role="status"></span>
+      </div>
+    </section>
+    <label class="monitor">
+      <span class="label" data-text="monitor">Монитор обоев</span>
+      <select id="monitor" aria-describedby="monitor-status" disabled><option>Выбрать монитор</option></select>
+    </label>
+    <p id="monitor-status" class="monitor-status" aria-live="polite" hidden></p>
+    <section id="updates" aria-labelledby="update-heading" tabindex="-1" hidden>
+      <div class="update-line">
+        <strong id="update-heading"></strong>
+        <span id="update-version"></span>
+      </div>
+      <label class="setting" id="update-setting">
+        <span class="glyph" aria-hidden="true">&#xE895;</span>
+        <span><span id="update-label"></span><small id="update-check"></small></span>
+        <input id="update-auto" type="checkbox" role="switch" aria-labelledby="update-label" aria-describedby="update-check update-status">
+      </label>
+      <label class="update-line" id="update-channels">
+        <span class="label" id="update-channel-label"></span>
+        <select id="update-channel" disabled aria-describedby="update-stability update-status">
+          <option value="stable">Stable</option>
+          <option value="dev">Dev</option>
+        </select>
+      </label>
+      <p id="update-stability" class="label" hidden></p>
+      <div id="update-preview" role="group" aria-labelledby="update-offer" hidden>
+        <p id="update-offer" aria-live="polite"></p>
+        <p id="update-warning"></p>
+        <div class="update-line">
+          <button type="button" id="update-confirm" aria-describedby="update-offer update-stability update-warning"></button>
+          <button type="button" id="update-cancel" aria-describedby="update-offer update-stability update-warning"></button>
+        </div>
+      </div>
+      <div aria-live="polite">
+        <p id="update-status" class="label" hidden></p>
+        <p id="update-error" hidden></p>
+      </div>
+      <div class="update-line">
+        <button type="button" id="update-reset" aria-describedby="update-status" hidden></button>
+        <button type="button" id="update-apply" aria-describedby="update-status" hidden></button>
+      </div>
+      <div id="update-release" hidden>
+        <div class="update-line">
+          <button type="button" id="update-news" aria-expanded="false" aria-controls="update-notes"></button>
+          <button type="button" id="update-dismiss" class="icon-button">×</button>
+        </div>
+        <p id="update-notes" hidden></p>
+      </div>
+    </section>
+  </main>
+  <div id="splitter" role="separator" tabindex="0" data-label="height" aria-label="Высота журнала" aria-controls="journal" aria-orientation="horizontal"></div>
+  <section id="journal" data-label="journal" aria-label="Журнал событий">
+    <header>
+      <button type="button" id="journal-toggle" aria-expanded="true" aria-controls="entries">
+        <span class="glyph" aria-hidden="true">&#xE756;</span> <span data-text="journal">Журнал событий</span>
+        <span class="glyph caret" aria-hidden="true">&#xE70D;</span>
+      </button>
+      <button type="button" id="process-toggle" aria-pressed="false" aria-controls="process-tree" data-text="processes">Процессы</button>
+      <span id="copy-status" class="label" aria-live="polite"></span>
+      <button type="button" class="icon-button" id="copy" aria-label="Копировать журнал" title="Копировать журнал" disabled><span class="glyph" aria-hidden="true">&#xE8C8;</span></button>
+      <button type="button" class="icon-button" id="clear" data-label="clear" aria-label="Очистить журнал" title="Очистить журнал" disabled><span class="glyph" aria-hidden="true">&#xE74D;</span></button>
+    </header>
+    <div id="entries" tabindex="0" data-label="entries" aria-label="Записи журнала" role="region"><p id="empty" data-text="noEntries">Записей пока нет</p></div>
+    <pre id="process-tree" tabindex="0" data-label="tree" aria-label="Процессы приложения" hidden></pre>
+  </section>
+  <footer>
+    <span class="indicator" id="api" data-tone="wait" aria-live="polite">Подключение локального API</span>
+    <button id="update-open" type="button" aria-controls="updates" hidden></button>
+    <span id="engine">CEF</span>
+  </footer>
+</body>
+</html>

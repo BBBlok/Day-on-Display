@@ -1,0 +1,35 @@
+#ifdef DOD_LAUNCHER
+1 24 "Launcher.manifest"
+#else
+1 24 "DayOnDisplay.manifest"
+#endif
+
+#ifdef PACKAGED_VERSION
+#include "product-version.h"
+1 ICON "day-on-display.ico"
+1 VERSIONINFO
+FILEVERSION VERSION_WORDS
+PRODUCTVERSION VERSION_WORDS
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "Day on Display"
+#ifdef DOD_LAUNCHER
+            VALUE "FileDescription", "Day on Display Launcher"
+#else
+            VALUE "FileDescription", "Day on Display"
+#endif
+            VALUE "FileVersion", VERSION_TEXT
+            VALUE "ProductVersion", VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+#endif

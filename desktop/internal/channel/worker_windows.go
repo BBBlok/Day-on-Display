@@ -1,0 +1,435 @@
+package channel
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"math/rand/v2"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"day-on-display/desktop/internal/install"
+	"day-on-display/desktop/internal/notestore"
+)
+
+// Status не даёт права запуска. Подготовка и применение повторно проверяют файлы.
+type Status struct {
+	CheckFailed                                 bool
+	Installed, Channel, Version                 string
+	Pending, Downloaded, AutoCheck, AutoInstall bool
+	Attempt, Success                            time.Time
+	Cursor                                      Cursor
+	Ready                                       Preparation
+}
+
+// До выхода используется уже открытый Store, после выхода запускатель повторяет
+// полную проверку с новым владельцем и подтверждением закрытого профиля.
+func (w *Worker) Preflight(ctx context.Context, id string, profile install.ProfileState, store *notestore.Store) error {
+	w.op.Lock()
+	defer w.op.Unlock()
+	st := w.Status()
+	if id == "" || st.Ready.ID != id || store == nil {
+		return errors.New("нет готового обновления")
+	}
+	_, s, _, err := w.downloaded(ctx, st.Cursor)
+	if err != nil {
+		return err
+	}
+	if w.state.Stage == nil {
+		return errors.New("нет подготовленного выпуска")
+	}
+	if err = w.resume(ctx, s); err != nil {
+		return err
+	}
+	return s.compatible(w.current, false, store, profile)
+}
+
+type Worker struct {
+	source      Verifier
+	current     install.Record
+	cache       cache
+	state       history
+	preview     Verified
+	status      atomic.Value
+	op          sync.Mutex
+	interrupt   sync.Mutex
+	cancel      context.CancelFunc
+	wake        chan struct{}
+	now         func() time.Time
+	verifiedID  string
+	checkFailed bool
+}
+
+// Общая конфигурация для хоста, запускателя и удаления.
+func NewWorker(ctx context.Context, root string, r install.Record) (*Worker, error) {
+	if PublicReleaseCheck() != nil {
+		return nil, nil
+	}
+	return production.open(ctx, root, r)
+}
+func (v Verifier) open(ctx context.Context, root string, r install.Record) (*Worker, error) {
+	version, err := v.parseVersion(r.Version)
+	if !v.ready() || err != nil || version.Channel != r.Channel || !validHash(r.PayloadHash) || r.Schema != 1 || !r.Protocol.Supported() {
+		return nil, nil
+	}
+	c, h, err := openCache(root, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := c.readHistory(r.ID, "revisions.json")
+	if err != nil {
+		return nil, err
+	}
+	for ch, cur := range saved.Cursors {
+		if err := advanceCursor(h.Cursors, ch, cur); err != nil {
+			return nil, err
+		}
+	}
+	if r.OriginalHash != "" && (r.Root != "" || !v.laboratory) {
+		signed, err := v.installedProof(r)
+		if err != nil {
+			return nil, err
+		}
+		if err = advanceCursor(h.Cursors, r.Channel, signed.Cursor()); err != nil {
+			return nil, err
+		}
+	}
+	if !maps.Equal(saved.Cursors, h.Cursors) {
+		if err = c.saveRevisions(ctx, h); err != nil {
+			return nil, err
+		}
+	}
+	w := &Worker{source: v, current: r, cache: c, state: h, wake: make(chan struct{}, 1), now: time.Now}
+	w.publish(false)
+	if len(h.Body) > 0 || len(h.Signature) > 0 || h.Pending != nil {
+		s, err := w.selection()
+		if err != nil {
+			h.Body, h.Signature, h.Pending = nil, nil, nil
+			if err = w.commit(ctx, h); err != nil {
+				return nil, err
+			}
+		} else {
+			w.publish(c.verified(ctx, s))
+			if h.Stage != nil && w.Status().Downloaded {
+				if err = w.resume(ctx, s); err != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+		}
+	}
+	return w, nil
+}
+
+func advanceCursor(cursors map[string]Cursor, ch string, next Cursor) error {
+	old := cursors[ch]
+	if old.Revision == next.Revision && old != next {
+		return errors.New("расхождение сохранённых ревизий")
+	}
+	if old.Revision < next.Revision {
+		cursors[ch] = next
+	}
+	return nil
+}
+
+func (w *Worker) Status() Status { return w.status.Load().(Status) }
+func (w *Worker) destination() string {
+	if p := w.state.Pending; p != nil {
+		return p.Destination.Channel
+	}
+	return w.current.Channel
+}
+func (w *Worker) selection() (Selection, error) {
+	ch := w.destination()
+	cur := w.state.Cursors[ch]
+	if cur == (Cursor{}) {
+		return Selection{}, errors.New("нет проверенной ревизии")
+	}
+	v, err := w.source.Verify(ch, cur, w.state.Body, w.state.Signature)
+	if err != nil {
+		return Selection{}, err
+	}
+	s, err := v.Select(w.current, cur, w.state.Pending)
+	if err == nil && w.state.Rejected[ch] == s.target.PayloadSHA256 {
+		return Selection{}, errors.New("выпуск уже откатывался")
+	}
+	return s, err
+}
+func (w *Worker) publish(downloaded bool) {
+	ch := w.destination()
+	st := Status{CheckFailed: w.checkFailed, Installed: w.current.Channel, Channel: ch, Pending: w.state.Pending != nil, AutoCheck: w.current.AutoCheck, AutoInstall: w.current.AutoInstall, Attempt: w.state.Attempt, Success: w.state.Success, Cursor: w.state.Cursors[ch]}
+	if s, err := w.selection(); err == nil {
+		st.Version = s.release.Version
+		st.Downloaded = downloaded
+		if p := w.state.Stage; downloaded && p != nil && p.ID == w.verifiedID && p.Cursor == st.Cursor && p.ReadyAt > 0 {
+			st.Ready = *p
+		}
+	}
+	w.status.Store(st)
+}
+func (w *Worker) commit(ctx context.Context, h history) error {
+	oldStage := w.state.Stage
+	ch := w.current.Channel
+	if h.Pending != nil {
+		ch = h.Pending.Destination.Channel
+	}
+	if p := h.Stage; p != nil && (len(h.Body) == 0 || p.Cursor != h.Cursors[ch] || p.SourceHash != w.current.PayloadHash) {
+		h.Stage = nil
+	}
+	if err := w.cache.save(ctx, h); err != nil {
+		return err
+	}
+	changed := !maps.Equal(h.Cursors, w.state.Cursors)
+	old := w.Status()
+	w.state = h
+	w.publish(old.Downloaded && old.Cursor == h.Cursors[w.destination()])
+	if oldStage != nil && (h.Stage == nil || h.Stage.ID != oldStage.ID) {
+		w.discard(*oldStage)
+	}
+	if changed {
+		return w.cache.saveRevisions(ctx, h)
+	}
+	return nil
+}
+
+// Сетевые операции сериализованы. Изменение выбора прерывает транспорт до
+// ожидания блокировки, поэтому поздний ответ не перезапишет новый выбор.
+func (w *Worker) operation(parent context.Context) (context.Context, func()) {
+	w.op.Lock()
+	ctx, cancel := context.WithCancel(parent)
+	w.interrupt.Lock()
+	w.cancel = cancel
+	w.interrupt.Unlock()
+	return ctx, func() {
+		cancel()
+		w.interrupt.Lock()
+		w.cancel = nil
+		w.interrupt.Unlock()
+		w.op.Unlock()
+	}
+}
+func (w *Worker) interruptRequest() {
+	w.interrupt.Lock()
+	if w.cancel != nil {
+		w.cancel()
+	}
+	w.interrupt.Unlock()
+}
+func (w *Worker) reschedule() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// SetAutomatic получает настройки после их сохранения владельцем установки.
+func (w *Worker) SetAutomatic(check, apply bool) {
+	if !check {
+		w.interruptRequest()
+	}
+	w.op.Lock()
+	defer w.op.Unlock()
+	changed := check != w.current.AutoCheck
+	w.current.AutoCheck, w.current.AutoInstall = check, apply
+	w.publish(w.Status().Downloaded)
+	if changed {
+		w.reschedule()
+	}
+}
+
+func (w *Worker) fetch(ctx context.Context, ch string, preview bool) (Verified, error) {
+	h := w.state
+	h.Attempt = w.now().UTC()
+	if err := w.commit(ctx, h); err != nil {
+		return Verified{}, err
+	}
+	v, err := w.source.Fetch(ctx, ch, h.Cursors[ch])
+	if err != nil {
+		if !preview && ctx.Err() == nil {
+			w.checkFailed = true
+			w.publish(w.Status().Downloaded)
+		}
+		return Verified{}, err
+	}
+	if !preview {
+		w.checkFailed = false
+	}
+	h.Success = w.now().UTC()
+	h.Cursors = maps.Clone(h.Cursors)
+	h.Cursors[ch] = v.Cursor()
+	if !preview {
+		h.Body, h.Signature = nil, nil
+		if _, err = v.Select(w.current, v.Cursor(), h.Pending); err == nil {
+			h.Body, h.Signature = v.SignedPair()
+		} else {
+			// В том числе пустой канал, равная версия и устаревшее согласие.
+			h.Pending = nil
+		}
+	}
+	if err = w.commit(ctx, h); err != nil {
+		return Verified{}, err
+	}
+	return v, nil
+}
+
+// Preview только для выбора другого канала. Не заменяет ожидающий комплект.
+func (w *Worker) Preview(ctx context.Context, ch string) (Verified, error) {
+	if !validChannel(ch) {
+		return Verified{}, errors.New("неизвестный канал")
+	}
+	if st := w.Status(); ch == st.Installed || ch == st.Channel {
+		return Verified{}, errors.New("канал уже выбран")
+	}
+	w.interruptRequest()
+	ctx, done := w.operation(ctx)
+	defer done()
+	w.preview = Verified{}
+	if ch == w.current.Channel || ch == w.destination() {
+		return Verified{}, errors.New("канал уже выбран")
+	}
+	v, err := w.fetch(ctx, ch, true)
+	if err == nil {
+		w.preview = v
+	}
+	return v, err
+}
+func (w *Worker) CancelPreview() {
+	w.interruptRequest()
+	w.op.Lock()
+	w.preview = Verified{}
+	w.op.Unlock()
+}
+
+// Choose с нулевым Cursor отменяет уже подтверждённый переход.
+func (w *Worker) Choose(ctx context.Context, cur Cursor) error {
+	w.interruptRequest()
+	w.op.Lock()
+	defer w.op.Unlock()
+	h := w.state
+	if cur == (Cursor{}) {
+		if h.Pending == nil {
+			return nil
+		}
+		h.Pending, h.Body, h.Signature = nil, nil, nil
+	} else {
+		if cur != w.preview.Cursor() || cur != h.Cursors[cur.Channel] {
+			return errors.New("выбор устарел")
+		}
+		a := w.current
+		p := &Consent{a.ID, a.Architecture, a.Version, a.Channel, a.PayloadHash, cur}
+		if target, err := w.preview.Select(a, cur, p); err == nil && h.Rejected[cur.Channel] == target.target.PayloadSHA256 {
+			return errors.New("выпуск уже откатывался")
+		} else if err != nil {
+			return err
+		}
+		h.Pending = p
+		h.Body, h.Signature = w.preview.SignedPair()
+	}
+	if err := w.commit(ctx, h); err != nil {
+		return err
+	}
+	w.preview = Verified{}
+	w.reschedule()
+	return nil
+}
+
+func (w *Worker) check(ctx context.Context) error {
+	ctx, done := w.operation(ctx)
+	defer done()
+	if !w.current.AutoCheck {
+		return nil
+	}
+	if _, err := w.fetch(ctx, w.destination(), false); err != nil {
+		return err
+	}
+	if len(w.state.Body) == 0 {
+		return nil
+	}
+	s, err := w.selection()
+	if err != nil {
+		return err
+	}
+	if !w.cache.verified(ctx, s) {
+		w.publish(false)
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = w.cache.download(ctx, s); err != nil {
+			return err
+		}
+	}
+	w.publish(true)
+	return nil
+}
+
+// Downloaded повторно проверяет текущую цель и файл под блокировкой.
+// Потребитель обязан исключить замену файла между проверкой и использованием.
+func (w *Worker) Downloaded(ctx context.Context, expected Cursor) (Verified, Selection, string, error) {
+	w.op.Lock()
+	defer w.op.Unlock()
+	return w.downloaded(ctx, expected)
+}
+
+func (w *Worker) downloaded(ctx context.Context, expected Cursor) (Verified, Selection, string, error) {
+	st := w.Status()
+	if !st.Downloaded || st.Cursor != expected {
+		return Verified{}, Selection{}, "", errors.New("нет загрузки для выбранной ревизии")
+	}
+	v, err := w.source.Verify(st.Channel, expected, w.state.Body, w.state.Signature)
+	if err != nil {
+		return Verified{}, Selection{}, "", err
+	}
+	s, err := v.Select(w.current, expected, w.state.Pending)
+	if err != nil {
+		return Verified{}, Selection{}, "", err
+	}
+	if !w.cache.verified(ctx, s) {
+		if ctx.Err() != nil {
+			return Verified{}, Selection{}, "", ctx.Err()
+		}
+		w.publish(false)
+		return Verified{}, Selection{}, "", errors.New("скачанный установщик не прошёл проверку")
+	}
+	return v, s, w.cache.setupPath(), nil
+}
+
+func (w *Worker) Run(ctx context.Context) {
+	w.loop(ctx, time.After, func() time.Duration { return rand.N(10*time.Minute) - 5*time.Minute })
+}
+
+// Часы UTC учитывают время сна, ограниченное ожидание не пропустит срок
+// на Windows, где таймер мог приостанавливаться до пробуждения.
+func (w *Worker) loop(ctx context.Context, after func(time.Duration) <-chan time.Time, jitter func() time.Duration) {
+	due := w.now().UTC().Add(3 * time.Minute)
+	retry := 0
+	for ctx.Err() == nil {
+		var timer <-chan time.Time
+		if w.Status().AutoCheck {
+			delay := due.Sub(w.now().UTC())
+			if delay <= 0 {
+				err := w.check(ctx)
+				if st := w.Status(); err == nil && st.AutoCheck && st.Downloaded && st.Ready.ID == "" {
+					err = w.Prepare(ctx, st.Cursor)
+				}
+				pause := 6*time.Hour + jitter()
+				if err != nil && retry < 2 {
+					pause = []time.Duration{5 * time.Minute, 30 * time.Minute}[retry]
+					retry++
+				} else {
+					retry = 0
+				}
+				due = w.now().UTC().Add(pause)
+				continue
+			}
+			timer = after(min(delay, time.Minute))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.wake:
+			retry = 0
+			due = w.now().UTC()
+		case <-timer:
+		}
+	}
+}

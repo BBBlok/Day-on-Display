@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10161b" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#e8eeec" media="(prefers-color-scheme: light)">
+  <title>Task Manager</title>
+  <link rel="icon" href="tasks-icon-192.png" type="image/png">
+  <link rel="stylesheet" href="tasks.css">
+</head>
+<body class="tasks-editor">
+  <main class="ne-shell">
+    <header class="ne-header">
+      <div><h1 data-notes-text="editorTitle"></h1><p data-notes-text="editorHint"></p></div>
+      <div class="ne-language"><span id="neLanguageLabel" data-notes-text="language"></span><button id="neLanguage" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="neLanguageMenu" aria-labelledby="neLanguageLabel neLanguageValue"><span id="neLanguageValue"></span><span aria-hidden="true">⌄</span></button><div id="neLanguageMenu" class="ne-language-menu" role="menu" aria-labelledby="neLanguageLabel" hidden></div></div>
+    </header>
+    <div class="ne-workspace">
+      <aside class="ne-sidebar"><nav id="neList"></nav><button id="neAdd" type="button" data-notes-text="add"></button><nav id="neCompleted"></nav><nav id="neTrash"></nav></aside>
+      <section class="ne-content">
+        <p class="ne-placeholder" id="nePlaceholder" data-notes-text="selectHint"></p>
+        <form id="neForm" hidden>
+          <label><span data-notes-text="title"></span><input id="neTitle" maxlength="500" autocomplete="off"></label>
+          <label><span data-notes-text="body"></span><textarea id="neBody" maxlength="20000" rows="10"></textarea></label>
+          <div class="ne-dates"><label><span data-notes-text="planned"></span><input id="nePlanned" type="text" readonly></label><label><span data-notes-text="deadline"></span><input id="neDeadline" type="text" readonly></label></div>
+          <label class="ne-check" id="neDoneField"><input id="neDone" type="checkbox"><span data-notes-text="done"></span></label>
+        </form>
+        <footer class="ne-actions" id="neTaskActions" hidden>
+          <button id="neReopen" type="button" data-notes-text="reopen" hidden></button>
+          <button id="neRestore" type="button" data-notes-text="restoreFromTrash" hidden></button>
+          <button class="ne-danger" id="neDelete" type="button" hidden></button>
+          <button class="ne-danger" id="nePurge" type="button" data-notes-text="deletePermanently" hidden></button>
+        </footer>
+      </section>
+    </div>
+    <footer class="ne-statusbar"><p id="neStatus" role="status" aria-live="polite"></p><div class="ne-global-actions"><button id="neReload" type="button" data-notes-text="reload"></button><button id="neRetrySave" type="button" data-notes-text="retrySave" hidden></button><button class="ne-primary" id="neSave" type="submit" form="neForm" data-notes-text="save"></button></div></footer>
+  </main>
+  <script type="module" src="js/tasks/entry.js"></script>
+</body>
+</html>
