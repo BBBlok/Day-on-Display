@@ -16,10 +16,11 @@ import (
 // DataContract описывает возможности сборки, независимо от номера выпуска.
 // Версия 1 означает чтение И запись всего базового набора без миграций.
 type DataContract struct {
-	PayloadHash   [32]byte
-	DataSchema    int
-	CEF           string
-	InstallSchema int
+	PreservesExtensions bool // Подтверждено для конкретной сборки, независимо от номера схемы.
+	PayloadHash         [32]byte
+	DataSchema          int
+	CEF                 string
+	InstallSchema       int
 	Protocol
 }
 
@@ -66,6 +67,9 @@ func CheckDataTransition(from, to DataContract, selected [32]byte, profile Profi
 	}
 	if tasks == nil {
 		return errors.New("нет владельца каталога задач")
+	}
+	if from.PreservesExtensions && to.PreservesExtensions {
+		return tasks.CheckExtendedTransition(profile.EditorScope)
 	}
 	return tasks.CheckTransition(profile.EditorScope)
 }

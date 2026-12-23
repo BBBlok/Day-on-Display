@@ -21,7 +21,7 @@ var production = publicSource(releasekeys.Updates())
 func publicSource(key ed25519.PublicKey) Verifier {
 	return Verifier{
 		origin: releaseBase, indices: indexBase, setupRedirect: setupRedirectBase, key: key, cef: releaseCEF,
-		devMinimum: 1, stableMinimum: 1,
+		devMinimum: 3, stableMinimum: 2,
 		transport: &http.Transport{DisableCompression: true},
 	}
 }

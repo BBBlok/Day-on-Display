@@ -96,7 +96,7 @@ func (s Selection) CheckTransition(from install.DataContract, actual [32]byte, p
 		return errors.New("нет описи цели")
 	}
 	r := s.release
-	to := install.DataContract{PayloadHash: actual, DataSchema: r.DataSchema, CEF: r.CEF, InstallSchema: r.InstallSchema, Protocol: r.Protocol}
+	to := install.DataContract{PreservesExtensions: r.PreservesExtensions, PayloadHash: actual, DataSchema: r.DataSchema, CEF: r.CEF, InstallSchema: r.InstallSchema, Protocol: r.Protocol}
 	return install.CheckDataTransition(from, to, [32]byte(digest), profile, tasks)
 }
 

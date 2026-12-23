@@ -2,6 +2,17 @@ import { messages as editor } from './editor-es.js';
 // Словарь испанского интерфейса. Стабильные ключи и параметры подстановки совпадают между языками.
 export const messages = {
   ...editor,
+  "backup.settingsTitle": "Ajustes del fondo",
+  "backup.settingsReplace": "Esto reemplazará la copia guardada en la última recuperación.",
+  "backup.settingsMissing": "No se encontraron los ajustes guardados del fondo.",
+  "backup.settingsUnreadable": "No se pudieron leer los ajustes del fondo.",
+  "backup.settingsUnavailable": "El almacenamiento no está disponible. Comprueba el espacio libre y vuelve a intentarlo.",
+  "backup.settingsScope": "Solo cambiarán los ajustes del fondo. Puedes perder los cambios recientes. Conservaremos el original. Las tareas y los borradores quedarán intactos.",
+  "backup.settingsPrevious": "Restaurar ajustes desde la copia",
+  "backup.settingsDefaults": "Usar ajustes predeterminados",
+  "backup.settingsFailed": "No se pudieron aplicar los ajustes de forma segura. Vuelve a intentar la recuperación.",
+  "backup.settingsUndo": "Deshacer la recuperación de ajustes",
+  "backup.settingsUndoHint": "Se restablecerá el estado original y se volverá a abrir la pantalla de recuperación. Disponible hasta que cambies los ajustes.",
   "backup.title": "Transferencia del perfil",
   "backup.scope": "Incluye preferencias y estado del fondo. Los datos del gestor de tareas se transfieren por separado.",
   "backup.export": "Exportar perfil",

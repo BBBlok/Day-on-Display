@@ -82,20 +82,23 @@ func LaunchWith(root string, args []string, u Updater) error {
 	if !busy {
 		defer windows.CloseHandle(lock)
 		if init {
-			return initialize(root, false, false)
+			return initialize(root, false, false, false)
 		}
 	}
 	if _, pending := os.Lstat(filepath.Join(root, "remove.json")); !os.IsNotExist(pending) {
-		return errors.New("завершите удаление через Uninstall.exe")
+		return ErrRemoving
 	}
 	if _, pending := os.Lstat(filepath.Join(root, "switch.json")); !os.IsNotExist(pending) && u != nil {
 		if busy || !desktop {
-			return errBusy
+			return ErrBusy
 		}
 		if recovery, ok := u.(interface {
 			Resume(string, []string, windows.Handle) error
 		}); ok {
-			return recovery.Resume(root, args, lock)
+			if e := recovery.Resume(root, args, lock); e != nil {
+				return errors.Join(ErrRecovery, e)
+			}
+			return nil
 		}
 	}
 	r, err := load(root)
@@ -103,7 +106,7 @@ func LaunchWith(root string, args []string, u Updater) error {
 		return err
 	}
 	if busy && version {
-		return errBusy
+		return ErrBusy
 	}
 	if busy {
 		if desktop {
@@ -120,9 +123,30 @@ func LaunchWith(root string, args []string, u Updater) error {
 				time.Sleep(50 * time.Millisecond)
 			}
 		}
-		return errors.New("установка занята, панель недоступна")
+		return fmt.Errorf("%w, панель недоступна", ErrBusy)
 	}
 	if !busy {
+		if desktop && request == "" {
+			if _, e := os.Lstat(filepath.Join(root, "switch.json")); os.IsNotExist(e) {
+				if checker, ok := u.(interface{ CheckNotes(Record, bool) error }); ok {
+					if err = checker.CheckNotes(r, !Background(args)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		// Профиль проверяем до запуска хоста и очереди обновлений.
+		// При отказе регистрация остаётся действительной для следующей попытки.
+		if r.ProfilePending && !version {
+			adopter, ok := u.(interface{ AdoptProfile(Record) error })
+			if !ok {
+				return ErrSavedProfile
+			}
+			if err = adopter.AdoptProfile(r); err != nil {
+				return err
+			}
+			r.ProfilePending = false
+		}
 		var first Login
 		if desktop && request == "" {
 			first = r.firstStart()
@@ -145,7 +169,7 @@ func LaunchWith(root string, args []string, u Updater) error {
 			}
 		}
 		if _, e := os.Lstat(filepath.Join(root, "switch.json")); !os.IsNotExist(e) {
-			return errors.New("нужно восстановление обновления")
+			return ErrRecovery
 		}
 	}
 	return StartHost(root, args, lock)

@@ -445,8 +445,8 @@ class ProbeClient : public CefClient, public CefLifeSpanHandler, public CefLoadH
           }
           if (type == "ready" || type == "pause" || type == "auto-pause" || type == "monitor" ||
               type == "autostart" || type == "copy" || type == "clear" || type == "processes" ||
-              type == "update-automatic" || type == "update-preview" || type == "update-cancel" ||
-              type == "update-choose" || type == "update-reset" || type == "update-apply" || type == "update-read") {
+              type == "update-automatic" || type == "update-switch" || type == "update-cancel" ||
+              type == "update-reset" || type == "update-apply" || type == "update-read") {
             channel_.Report("control " + CefWriteJSON(root, JSON_WRITER_DEFAULT).ToString());
             callback->Success("null");
           } else {

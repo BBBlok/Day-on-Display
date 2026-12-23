@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,10 +26,11 @@ var (
 // JSON хранит строки в форме JSON.stringify, включая одиночные UTF-16 суррогаты.
 // Это сохраняет исходное значение и точную границу размера при передаче Node ↔ Go.
 type jsonValue struct {
-	atom   string
-	array  []jsonValue
-	fields map[string]jsonValue
-	keys   []string
+	unsafeNumber bool
+	atom         string
+	array        []jsonValue
+	fields       map[string]jsonValue
+	keys         []string
 }
 
 type compactParser struct {
@@ -92,6 +95,9 @@ func (p *compactParser) value() jsonValue {
 	atom := string(p.data[start:p.pos])
 	if first := atom[0]; first == '-' || first >= '0' && first <= '9' {
 		n, _ := strconv.ParseFloat(atom, 64)
+		// JSON.stringify превращает бесконечность в null. До нормализации
+		// запоминаем числа, которые нельзя принимать в расширениях.
+		unsafe := math.IsInf(n, 0) || math.Trunc(n) == n && math.Abs(n) > maxRevision
 		switch {
 		case math.IsInf(n, 0):
 			atom = "null"
@@ -101,6 +107,7 @@ func (p *compactParser) value() jsonValue {
 			b, _ := json.Marshal(n)
 			atom = string(b)
 		}
+		return jsonValue{atom: atom, unsafeNumber: unsafe}
 	}
 	return jsonValue{atom: atom}
 }
@@ -229,17 +236,48 @@ func jsWhitespace(ch rune) bool {
 var noteKeys = []string{"\"id\"", "\"title\"", "\"body\"", "\"done\"", "\"planned\"", "\"deadline\""}
 var trashNoteKeys = append(append([]string(nil), noteKeys...), `"trashed"`)
 
+const extensionKey = `"extensions"`
+
+func (v jsonValue) validExtension(depth int) bool {
+	if depth > 24 || v.unsafeNumber {
+		return false
+	}
+	for key, child := range v.fields {
+		switch key {
+		case `"__proto__"`, `"constructor"`, `"prototype"`:
+			return false
+		}
+		if !child.validExtension(depth + 1) {
+			return false
+		}
+	}
+	for _, child := range v.array {
+		if !child.validExtension(depth + 1) {
+			return false
+		}
+	}
+	return true
+}
+
+// Браузер вправе переставить ключи объекта, порядок элементов массива значим.
+func (v jsonValue) equal(other jsonValue) bool {
+	return v.atom == other.atom && (v.fields == nil) == (other.fields == nil) &&
+		maps.EqualFunc(v.fields, other.fields, jsonValue.equal) &&
+		slices.EqualFunc(v.array, other.array, jsonValue.equal)
+}
+
 type document struct {
-	json     string
-	revision int64
-	notes    []jsonValue
+	json       string
+	revision   int64
+	notes      []jsonValue
+	extensions map[string]jsonValue
 }
 
 func parseDocument(raw []byte) (document, error) {
 	return parseNotes(raw, false)
 }
 
-// При переходе между сборками исключаем расширения v1, которые next не перенесёт.
+// При переходе между сборками исключаем поля v1, которые next не перенесёт.
 // Обычный обмен со старым сервером сохраняет прежние правила JSON.parse.
 func parseNotes(raw []byte, strict bool) (document, error) {
 	if !utf8.Valid(raw) || !json.Valid(raw) {
@@ -256,13 +294,28 @@ func parseNotes(raw []byte, strict bool) (document, error) {
 		return document{}, ErrInvalidDocument
 	}
 	ids := make(map[string]bool, len(notes))
+	var extensions map[string]jsonValue
 	for _, note := range notes {
 		id, _ := note.field("id").string()
 		title, _ := note.field("title").string()
 		body, hasBody := note.field("body").string()
 		done := note.field("done").atom
 		trashed, hasTrash := note.fields[`"trashed"`]
-		if strict && ((!hasTrash && len(note.keys) != len(noteKeys)) || (hasTrash && len(note.keys) != len(trashNoteKeys))) {
+		keyCount := len(noteKeys)
+		if hasTrash {
+			keyCount++
+		}
+		if block, ok := note.fields[extensionKey]; ok {
+			if parser.duplicate || block.fields == nil || !block.validExtension(0) {
+				return document{}, ErrInvalidDocument
+			}
+			keyCount++
+			if extensions == nil {
+				extensions = make(map[string]jsonValue)
+			}
+			extensions[note.field("id").atom] = block
+		}
+		if strict && len(note.keys) != keyCount {
 			return document{}, ErrInvalidDocument
 		}
 		if !noteID.MatchString(id) || ids[id] || strings.TrimFunc(title, jsWhitespace) == "" ||
@@ -284,10 +337,10 @@ func parseNotes(raw []byte, strict bool) (document, error) {
 	if out.Len() > MaxBytes {
 		return document{}, ErrInvalidDocument
 	}
-	return document{json: out.String(), revision: revision, notes: notes}, nil
+	return document{json: out.String(), revision: revision, notes: notes, extensions: extensions}, nil
 }
 
-func (d document) next() (string, error) {
+func (d document) next(current document) (string, error) {
 	var out bytes.Buffer
 	out.WriteString("{\"version\":1,\"revision\":")
 	out.WriteString(strconv.FormatInt(d.revision+1, 10))
@@ -299,6 +352,16 @@ func (d document) next() (string, error) {
 		note.keys = noteKeys
 		if note.field("trashed").atom == "true" {
 			note.keys = trashNoteKeys
+		}
+		// Редактор меняет только известные поля. Расширение остаётся у того же
+		// ID до окончательного удаления, даже если редактор его не прислал.
+		block, exists := current.extensions[note.field("id").atom]
+		if supplied, ok := note.fields[extensionKey]; ok && (!exists || !supplied.equal(block)) {
+			return "", ErrInvalidDocument
+		}
+		if exists {
+			note.keys = append(slices.Clip(note.keys), extensionKey)
+			note.fields[extensionKey] = block
 		}
 		note.appendTo(&out)
 	}

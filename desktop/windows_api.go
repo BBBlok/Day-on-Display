@@ -107,7 +107,7 @@ var monitorCallback = syscall.NewCallback(func(handle, _, _, _ uintptr) uintptr 
 
 func useDPIContext(context uintptr) (func(), error) {
 	if err := setThreadDPIContext.Find(); err != nil {
-		return nil, errors.New("Windows не предоставила DPI API рабочего стола. Обновите Windows 10 и повторите запуск")
+		return nil, hostNotice{errors.New(windowsText("Недоступно управление масштабом экрана. Обновите Windows и повторите запуск", "Display scaling is unavailable. Update Windows and try again", "La escala de pantalla no está disponible. Actualiza Windows y vuelve a intentarlo"))}
 	}
 	previous, _, err := setThreadDPIContext.Call(context)
 	if previous == 0 && context == perMonitorV2 && errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
@@ -132,7 +132,7 @@ func listMonitors() ([]monitor, error) {
 	}
 	monitors := monitorScan.items
 	if len(monitors) == 0 {
-		return nil, errors.New("Windows не вернула ни одного дисплея")
+		return nil, hostNotice{errors.New(windowsText("Windows не обнаружила мониторов", "Windows detected no displays", "Windows no detectó ningún monitor"))}
 	}
 	slices.SortFunc(monitors, func(a, b monitor) int { return strings.Compare(a.Name, b.Name) })
 	return monitors, nil

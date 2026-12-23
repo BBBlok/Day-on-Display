@@ -1,3 +1,4 @@
+import { importSettings, undoSettingsRecovery } from './settings.js';
 import { createProfileStorage } from './profile-storage.js';
 import { layoutKey, validLayoutRows } from '../ui/layout.js';
 
@@ -25,6 +26,7 @@ function safeValue(value, depth = 0) {
 function validValue(key, value) {
   if (key === locale) return ['en', 'ru', 'es'].includes(value);
   if (!record(value) || !safeValue(value)) return false;
+  if (key === 'dod.settings.v2') importSettings(null, value);
   if (key === layoutKey) {
     return (value.rows == null || validLayoutRows(value.rows)) && (value.spots == null || record(value.spots));
   }
@@ -87,6 +89,14 @@ async function stageImport(root, storage, durable, text) {
 
 export function createProfileTransfer(root, runtime, flushSettings, defaults) {
   return {
+    settingsUndo() {
+      const undo = undoSettingsRecovery(root.localStorage);
+      return undo && (() => {
+        flushSettings();
+        undo(() => root.dispatchEvent?.(new Event('dod-profile-writing')));
+        root.location.reload();
+      });
+    },
     async export() {
       flushSettings();
       const values = {};
@@ -105,6 +115,7 @@ export function createProfileTransfer(root, runtime, flushSettings, defaults) {
     async stage(text) {
       const compact = JSON.stringify(parseProfile(text));
       await withImportLock(root, async () => {
+        flushSettings();
         const storage = root.localStorage;
         const durable = importStorage(root);
         try { await stageImport(root, storage, durable, compact); }
@@ -166,7 +177,18 @@ async function recoverImport(root, storage, mark, measure) {
       storage.setItem(pendingKey, `done:${journal.id}`);
       return status;
     };
-    const { values } = parseProfile(journal.text);
+    const profile = parseProfile(journal.text);
+    const { values } = profile;
+    // В журнал попадает итог с местными параметрами. При повторе после сбоя
+    // нельзя собирать его заново из уже частично заменённого localStorage.
+    const key = 'dod.settings.v2';
+    if (journal.phase === 'staged' && Object.hasOwn(values, key)) {
+      try {
+        values[key] = importSettings(storage.getItem(key), values[key]);
+        journal.text = JSON.stringify(profile);
+        parseProfile(journal.text);
+      } catch (_) { return finish('backup.failed'); }
+    }
     const next = Object.entries(values).map(([key, value]) => [key, encode(key, value)]);
     storage.setItem(pendingKey, `pending:${journal.id}`);
     if (journal.phase === 'committed') {

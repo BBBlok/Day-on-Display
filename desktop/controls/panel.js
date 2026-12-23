@@ -159,25 +159,20 @@ const strings = {
   off: ['Автоматическая проверка выключена.', 'Automatic checks are off.', 'La comprobación automática está desactivada.'],
   installed: ['Установлено', 'Installed', 'Versión instalada'],
   channel: ['Канал обновлений', 'Update channel', 'Canal de actualizaciones'],
-  downloadPaused: ['Выбор сохранён. Для фоновой загрузки включите автообновление.', 'Choice saved. Enable automatic updates to download in the background.', 'Selección guardada. Activa las actualizaciones automáticas para descargar en segundo plano.'],
+  notesInvalid: ['Проверьте формат и целостность notes.json. Задачи не изменены.', 'Check the format and integrity of notes.json. Tasks are unchanged.', 'Comprueba el formato y la integridad de notes.json. Las tareas no se han modificado.'],
+  notesUnavailable: ['Нет доступа к задачам. Закройте другие копии приложения и повторите попытку.', 'Cannot access tasks. Close other copies of the app and try again.', 'No se puede acceder a las tareas. Cierra otras copias de la aplicación e inténtalo de nuevo.'],
+  prepareFailed: ['Не удалось подготовить переход. Отмените выбор и повторите попытку.', 'Could not prepare the switch. Cancel the selection and try again.', 'No se pudo preparar el cambio. Cancela la selección y vuelve a intentarlo.'],
   manual: ['Проверка и загрузка включены. Установка вручную.', 'Checks and downloads are on. Install manually.', 'Comprobación y descarga activadas. Instalación manual.'],
   login: ['После подготовки установка возможна при следующем входе в Windows.', 'Once ready, the update can install at the next Windows sign-in.', 'Cuando esté lista, la actualización podrá instalarse al volver a iniciar sesión en Windows.'],
-  saveOnly: ['Выбор сохранится без фоновой загрузки.', 'Your choice will be saved without a background download.', 'Se guardará tu selección sin descargar en segundo plano.'],
   dev: ['Новые функции появляются раньше всего. Риск сбоев выше.', 'Get new features first. Higher risk of crashes.', 'Recibe las novedades antes que nadie. Mayor riesgo de fallos.'],
   stable: ['Проверенные функции для повседневной работы.', 'Tested features for everyday use.', 'Funciones probadas para el uso diario.'],
+  awaiting: ['Выбран канал', 'Channel selected', 'Canal seleccionado'],
   pendingChoice: ['Выбран переход', 'Switch pending', 'Cambio pendiente'],
   reset: ['Отменить переход', 'Cancel switch', 'Cancelar el cambio'],
-  waiting: ['Получаем сведения о выпуске…', 'Getting release details…', 'Consultando la versión…'],
-  switch: ['Перейти на другую версию?', 'Switch to another version?', '¿Cambiar de versión?'],
-  downgrade: ['Вернуться на предыдущую версию?', 'Switch to an older version?', '¿Volver a una versión anterior?'],
-  warning: [
-    'При возврате на старую версию заметки можно потерять безвозвратно. Сохраните резервную копию. Без подтверждённой совместимости возврат будет заблокирован.',
-    'Downgrading may permanently erase notes. Back them up first. Downgrades are blocked unless data compatibility is confirmed.',
-    'Volver a una versión anterior puede borrar tus notas para siempre. Guarda una copia de seguridad. El cambio se bloqueará si no se confirma la compatibilidad de los datos.',
-  ],
-  confirm: ['Перейти на', 'Switch to', 'Cambiar a'],
-  rollback: ['Вернуться к', 'Roll back to', 'Volver a'],
-  cancel: ['Отмена', 'Cancel', 'Cancelar'],
+  waiting: ['Проверяем и готовим переход…', 'Checking and preparing the switch…', 'Comprobando y preparando el cambio…'],
+  toDev: ['В предварительных версиях новые функции появляются раньше. Возможны ошибки.', 'Preview releases get new features earlier and may contain bugs.', 'Las versiones preliminares reciben antes las novedades y pueden contener errores.'],
+  toStable: ['Вы переходите на стабильный канал. Некоторые новые функции могут быть недоступны.', 'You are switching to Stable. Some new features may be unavailable.', 'Vas a cambiar al canal estable. Algunas funciones nuevas podrían no estar disponibles.'],
+  cancel: ['Прервать проверку', 'Stop checking', 'Detener comprobación'],
   downloaded: ['Пакет загружен, но ещё не готов к установке.', 'Downloaded, not yet ready to install.', 'Descarga completa. Aún no está lista para instalarse.'],
   restart: ['Перезапустится только Day on Display.', 'Only Day on Display will restart.', 'Solo se reiniciará Day on Display.'],
   apply: ['Обновить сейчас', 'Update now', 'Actualizar ahora'],
@@ -188,7 +183,8 @@ const strings = {
   recovery: ['Обновление прервано. Закройте приложение и откройте его снова для восстановления.', 'Update interrupted. Close and reopen the app to recover.', 'Actualización interrumpida. Cierra y vuelve a abrir la aplicación para recuperarla.'],
   repair: ['Не удалось проверить установку. Запустите установщик этой же сборки для восстановления.', 'Cannot verify the installation. Run Setup for this build to repair it.', 'No se ha podido verificar la instalación. Ejecuta el instalador de esta versión para repararla.'],
   offline: ['Не удалось проверить обновления.', 'Could not check for updates.', 'No se pudieron buscar actualizaciones.'],
-  incompatible: ['Совместимость данных не подтверждена. Переход заблокирован.', 'Data compatibility not confirmed. Change blocked.', 'Compatibilidad de datos sin confirmar. Cambio bloqueado.'],
+  incompatible: ['Совместимость данных не подтверждена. Установленная версия сохранена. Скопируйте важные заметки в другое место. Отмените переход и проверьте формат профиля.', 'Data compatibility is unconfirmed. Your installed version is unchanged. Copy important notes elsewhere. Cancel the switch and check the profile format.', 'No se pudo confirmar la compatibilidad. Se conserva la versión instalada. Copia las notas importantes en otro lugar. Cancela el cambio y comprueba el formato del perfil.'],
+  signature: ['Подпись списка обновлений не прошла проверку. Выпуск отклонён.', 'The update list signature could not be verified. Release rejected.', 'No se pudo verificar la firma de la lista de actualizaciones. Versión rechazada.'],
   stale: ['Выпуск изменился. Выберите версию заново.', 'Release changed. Select the version again.', 'La versión ha cambiado. Vuelve a elegir la versión.'],
   save: ['Не удалось сохранить выбор.', 'Could not save your choice.', 'No se pudo guardar tu selección.'],
   editor: ['Сохраните изменения и закройте редактор.', 'Save your changes and close the editor.', 'Guarda los cambios y cierra el editor.'],
@@ -224,7 +220,7 @@ function renderUpdates(next) {
   text('version', known ? [t('installed'), channelNames[next.installed], next.version].join(' · ') : next.version || t('local'));
   updateElement('setting').hidden = !next.configured;
   updateElement('auto').checked = !!next.automatic;
-  updateElement('auto').disabled = !!(next.busy || next.preview);
+  updateElement('auto').disabled = !!next.busy;
   const success = Date.parse(next.success);
   const attempt = Date.parse(next.attempt);
   const when = time => new Date(time).toLocaleString(lang, { dateStyle: 'short', timeStyle: 'short' });
@@ -235,31 +231,24 @@ function renderUpdates(next) {
   text('check', checks);
 
   const { previewing, release } = next;
-  const preview = next.preview;
   updateElement('channels').hidden = !known;
-  channel.disabled = !available || !!(next.busy || preview || previewing || next.pending);
-  if (!previewing) channel.value = preview?.channel || selected;
+  channel.disabled = !available || !!(next.busy || previewing || next.pending);
+  if (!previewing) channel.value = selected;
   text('stability', known ? t(channel.value) : '');
   for (const option of channel.options) option.disabled = [next.installed, next.channel].includes(option.value);
-  updateElement('preview').hidden = !(preview || previewing);
-  text('offer', preview ? [
-    t(preview.downgrade ? 'downgrade' : 'switch'),
-    channelNames[next.installed], next.version, '→', channelNames[preview.channel], preview.version,
-    t(next.automatic ? 'login' : next.autoCheck ? 'manual' : 'saveOnly'),
-  ].join(' ') : t('waiting'));
-  text('warning', preview?.downgrade ? t('warning') : '');
-  text('confirm', preview ? [t(preview.downgrade ? 'rollback' : 'confirm'), channelNames[preview.channel], preview.version].join(' ') : '');
-  updateElement('confirm').disabled = !!next.busy;
-  updateElement('cancel').disabled = !!next.busy && !previewing;
+  updateElement('preview').hidden = !previewing;
+  text('offer', previewing ? t('waiting') : '');
   const status = [];
   if (!next.configured) {
     if (!next.error) status.push(t(next.version ? 'local' : 'unavailable'));
   } else if (!available) status.push(t('unavailable'));
-  else if (!preview && !previewing) {
-    if (next.pending) status.push([t('pendingChoice'), channelNames[selected], next.target].filter(Boolean).join(' · '));
+  else if (!previewing) {
+    if (next.pending) {
+      status.push([t(next.target ? 'pendingChoice' : 'awaiting'), channelNames[selected], next.target].filter(Boolean).join(' · '));
+      status.push(t(selected === 'dev' ? 'toDev' : 'toStable'));
+    }
     if (!next.autoCheck) {
       status.push(t('off'));
-      if (next.pending && !next.downloaded && !next.ready) status.push(t('downloadPaused'));
     } else if (!next.automatic) status.push(t('manual'));
     if (next.ready) {
       if (!next.pending && next.target) status.push(next.target);
@@ -269,18 +258,18 @@ function renderUpdates(next) {
   }
   text('status', status.join(' '));
   text('error', t(next.error));
-  const canAct = available && !preview && !previewing;
+  const canAct = available && !previewing;
   text('reset', canAct && next.pending ? t('reset') : '');
   text('apply', canAct && next.ready ? t('apply') : '');
   updateElement('apply').disabled = updateElement('reset').disabled = !!next.busy;
 
   // При отключении элемента Chromium сбрасывает фокус на body до следующего снимка.
   if (focused !== document.body) {
-    restoreFocus = ['channel', 'confirm', 'cancel', 'reset'].some(id => focused === updateElement(id)) &&
+    restoreFocus = ['channel', 'cancel', 'reset'].some(id => focused === updateElement(id)) &&
       (focused.disabled || !!focused.closest('[hidden]'));
   }
   if (restoreFocus && (!next.busy || previewing)) {
-    const target = previewing || preview ? updateElement('cancel') : next.pending ? updateElement('reset') : channel;
+    const target = previewing ? updateElement('cancel') : next.pending ? updateElement('reset') : channel;
     if (!target.disabled && !target.closest('[hidden]')) target.focus();
     restoreFocus = false;
   }
@@ -319,12 +308,9 @@ updateElement('auto').addEventListener('click', event => {
 });
 updateElement('channel').addEventListener('change', event => {
   if (event.target.disabled) return;
-  sendUpdate('update-preview', { channel: event.target.value });
+  sendUpdate('update-switch', { channel: event.target.value });
 });
 updateElement('cancel').addEventListener('click', () => sendUpdate('update-cancel'));
-updateElement('confirm').addEventListener('click', () => {
-  if (updates.preview) sendUpdate('update-choose', { token: updates.preview.token });
-});
 updateElement('reset').addEventListener('click', () => sendUpdate('update-reset'));
 updateElement('apply').addEventListener('click', () => {
   if (updates.ready) sendUpdate('update-apply', { token: updates.ready });

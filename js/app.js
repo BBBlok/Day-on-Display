@@ -27,7 +27,7 @@ import { createClock } from './widgets/clock.js';
 import { createFocusLine } from './widgets/focus-line.js';
 import { createDemo } from './preview/demo.js';
 import { createSpring } from './core/motion.js';
-import { createSettings } from './core/settings.js';
+import { createSettings, readSettings } from './core/settings.js';
 import { createDiagnostics } from './core/diagnostics.js';
 import { connectDesktopHost, createDesktopStartupTrace, desktopHostChannel } from './core/desktop-host.js';
 import { applyPendingProfile, createProfileTransfer, profileSettled } from './core/profile-transfer.js';
@@ -53,20 +53,40 @@ function connectDesktopPage(channel, options) {
   });
 }
 
-function showProfileRecovery({ t }) {
+function showProfileRecovery({ t }, source) {
   startup?.event?.('profile.blocked');
   const panel = document.createElement('main');
   panel.className = 'profile-recovery';
   const title = document.createElement('h1');
-  title.textContent = t('backup.title');
+  title.textContent = t(source ? 'backup.settingsTitle' : 'backup.title');
   const notice = document.createElement('p');
   notice.setAttribute('role', 'alert');
-  notice.textContent = t('backup.recoveryBlocked');
+  notice.textContent = t(source?.error || 'backup.recoveryBlocked');
   const retry = document.createElement('button');
   retry.type = 'button';
   retry.textContent = t('backup.retryRecovery');
   retry.addEventListener('click', () => location.reload());
   panel.append(title, notice, retry);
+  if (source?.recover) {
+    const warning = document.createElement('p');
+    warning.textContent = t('backup.settingsScope');
+    if (source.replacing) warning.textContent += ' ' + t('backup.settingsReplace');
+    panel.append(warning);
+    for (const previous of source.available ? [true, false] : [false]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = t(previous ? 'backup.settingsPrevious' : 'backup.settingsDefaults');
+      button.addEventListener('click', () => {
+        try {
+          source.recover(previous);
+          location.reload();
+        } catch (_) {
+          notice.textContent = t('backup.settingsFailed');
+        }
+      });
+      panel.append(button);
+    }
+  }
   document.body.replaceChildren(panel);
 
   const channel = desktopHostChannel(window, new URLSearchParams(location.search));
@@ -78,6 +98,10 @@ function showProfileRecovery({ t }) {
 
 // Точка сборки Day on Display: зависимости компонентов, применение настроек и один общий кадровый/секундный цикл.
 export function startApp(I, restoreStatus = '') {
+  let source;
+  try { source = readSettings(window.localStorage); }
+  catch (_) { source = { error: 'backup.settingsUnavailable' }; }
+  if (source.error) return showProfileRecovery(I, source);
   startup?.mark('Начинаю инициализацию сцены');
   const root = document.documentElement;
   const body = document.body;
@@ -124,7 +148,19 @@ export function startApp(I, restoreStatus = '') {
   let layout, openSettings;
   const Spring = createSpring(shot);
   startup?.mark('Чтение настроек сцены');
-  const store = createSettings({ params, onChange: applySettings, onReset(fontChanged) { applySettings(fontChanged ? 'font' : 'reset'); clock.render(true); } });
+  let saveFailed = false;
+  const store = createSettings({ params, source, onChange: applySettings,
+    onFailure() {
+      saveFailed = true;
+      initialHost?.postMessage('dod-profile-writing');
+    },
+    onSaved() {
+      if (saveFailed && profileSettled()) initialHost?.postMessage('dod-profile-settled');
+      saveFailed = false;
+      window.dispatchEvent(new Event('dod-settings-saved'));
+    },
+    onReset(fontChanged) { applySettings(fontChanged ? 'font' : 'reset'); clock.render(true); } });
+  if (profileSettled()) initialHost?.postMessage('dod-profile-settled');
   startup?.mark('Настройки сцены прочитаны');
   const { settings, emit } = store;
   const runtime = { focus: params.get('focus') || '', settingsButton: 'auto', fps: desktopChannel ? 30 : 60, place: params.get('city') || '' };
@@ -554,6 +590,9 @@ export function startApp(I, restoreStatus = '') {
     bloom: pointer.bloom,
     subscribe: store.subscribe,
   });
+  window.addEventListener('pagehide', () => {
+    try { store.flush(); } catch (_) { initialHost?.postMessage('dod-profile-writing'); }
+  });
   const profileTransfer = createProfileTransfer(window, runtime, store.flush, store.defaults);
   startup?.mark('Раскладка создана, инициализирую настройки');
   const panel = initSettingsPanel({
@@ -644,7 +683,6 @@ const pendingProfile = applyPendingProfile(window, startup?.mark, startup?.measu
 startup?.measure?.('bundle.sync.end');
 Promise.resolve(pendingProfile).then(async status => {
   startup?.mark('Проверка профиля завершена', status);
-  if (profileSettled() && status !== 'backup.recoveryBlocked') initialHost?.postMessage('dod-profile-settled');
   const I = createI18n(window, {
     en,
     ru: () => import(/* webpackChunkName: "locale-ru" */ './locales/ru.js'),

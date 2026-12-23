@@ -9,7 +9,7 @@ import (
 
 func requireDesktopWindows(major uint32) error {
 	if major < 10 {
-		return errors.New("для Day on Display нужна Windows 10 или новее")
+		return hostNotice{errors.New(windowsText("Для Day on Display нужна Windows 10 или новее", "Day on Display requires Windows 10 or later", "Day on Display requiere Windows 10 o posterior"))}
 	}
 	return nil
 }

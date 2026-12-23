@@ -15,6 +15,7 @@ import (
 
 // Status не даёт права запуска. Подготовка и применение повторно проверяют файлы.
 type Status struct {
+	CheckError                                  error
 	CheckFailed                                 bool
 	Installed, Channel, Version                 string
 	Pending, Downloaded, AutoCheck, AutoInstall bool
@@ -59,6 +60,8 @@ type Worker struct {
 	now         func() time.Time
 	verifiedID  string
 	checkFailed bool
+	checkError  error
+	guard       func(Verified) error
 }
 
 // Общая конфигурация для хоста, запускателя и удаления.
@@ -137,6 +140,9 @@ func (w *Worker) destination() string {
 	if p := w.state.Pending; p != nil {
 		return p.Destination.Channel
 	}
+	if w.state.Waiting != "" {
+		return w.state.Waiting
+	}
 	return w.current.Channel
 }
 func (w *Worker) selection() (Selection, error) {
@@ -157,7 +163,7 @@ func (w *Worker) selection() (Selection, error) {
 }
 func (w *Worker) publish(downloaded bool) {
 	ch := w.destination()
-	st := Status{CheckFailed: w.checkFailed, Installed: w.current.Channel, Channel: ch, Pending: w.state.Pending != nil, AutoCheck: w.current.AutoCheck, AutoInstall: w.current.AutoInstall, Attempt: w.state.Attempt, Success: w.state.Success, Cursor: w.state.Cursors[ch]}
+	st := Status{CheckError: w.checkError, CheckFailed: w.checkFailed, Installed: w.current.Channel, Channel: ch, Pending: w.state.Pending != nil, AutoCheck: w.current.AutoCheck, AutoInstall: w.current.AutoInstall, Attempt: w.state.Attempt, Success: w.state.Success, Cursor: w.state.Cursors[ch]}
 	if s, err := w.selection(); err == nil {
 		st.Version = s.release.Version
 		st.Downloaded = downloaded
@@ -247,29 +253,103 @@ func (w *Worker) fetch(ctx context.Context, ch string, preview bool) (Verified, 
 	if err != nil {
 		if !preview && ctx.Err() == nil {
 			w.checkFailed = true
+			w.checkError = err
 			w.publish(w.Status().Downloaded)
 		}
 		return Verified{}, err
 	}
 	if !preview {
 		w.checkFailed = false
+		w.checkError = nil
 	}
 	h.Success = w.now().UTC()
 	h.Cursors = maps.Clone(h.Cursors)
 	h.Cursors[ch] = v.Cursor()
 	if !preview {
 		h.Body, h.Signature = nil, nil
-		if _, err = v.Select(w.current, v.Cursor(), h.Pending); err == nil {
-			h.Body, h.Signature = v.SignedPair()
-		} else {
-			// В том числе пустой канал, равная версия и устаревшее согласие.
+		// Предпочтение переживает пустой канал и замену выпуска. Старое
+		// разрешение на конкретный пакет нельзя перенести на новые байты.
+		if h.Pending != nil && h.Pending.Destination != v.Cursor() && w.guard != nil {
 			h.Pending = nil
+			h.Waiting = ch
+		}
+		if h.Waiting != "" {
+			if _, ok := v.Release(); !ok {
+				w.checkError = ErrEmpty
+			} else if w.guard == nil {
+				w.checkError = ErrIncompatible
+			} else if w.checkError = w.guard(v); w.checkError == nil {
+				a := w.current
+				h.Pending = &Consent{a.ID, a.Architecture, a.Version, a.Channel, a.PayloadHash, v.Cursor()}
+			}
+		}
+		if w.checkError == nil {
+			target, e := v.Select(w.current, v.Cursor(), h.Pending)
+			if e == nil && h.Rejected[ch] != target.target.PayloadSHA256 {
+				h.Waiting = ""
+				h.Body, h.Signature = v.SignedPair()
+			} else {
+				if h.Waiting != "" {
+					w.checkError = ErrRejected
+				}
+				h.Pending = nil
+			}
 		}
 	}
 	if err = w.commit(ctx, h); err != nil {
 		return Verified{}, err
 	}
 	return v, nil
+}
+
+var ErrEmpty = errors.New("канал пока пуст")
+var ErrRejected = errors.New("выпуск недоступен для перехода")
+var ErrUnsettled = errors.New("ожидается сохранение данных")
+
+// Хост устанавливает проверку открытого профиля до запуска фоновой проверки.
+func (w *Worker) SetProfileCheck(check func(Verified) error) {
+	w.op.Lock()
+	defer w.op.Unlock()
+	w.guard = check
+}
+
+var ErrPreparation = errors.New("не удалось подготовить переход")
+
+// Prefer сохраняет выбор до обращения к сети. Наличие выбранного канала
+// само по себе не разрешает ни подготовку, ни замену установленного приложения.
+func (w *Worker) Prefer(ctx context.Context, ch string) error {
+	w.interruptRequest()
+	ctx, done := w.operation(ctx)
+	defer done()
+	if !validChannel(ch) || ch == w.current.Channel || w.guard == nil || w.state.Pending != nil {
+		return errors.New("недоступный выбор канала")
+	}
+	h := w.state
+	h.Waiting = ch
+	h.Body, h.Signature = nil, nil
+	w.preview = Verified{}
+	w.checkFailed, w.checkError = false, nil
+	if err := w.commit(ctx, h); err != nil {
+		return err
+	}
+	_, err := w.fetch(ctx, ch, false)
+	if err == nil && ctx.Err() == nil && w.state.Pending != nil {
+		if w.current.AutoCheck {
+			w.reschedule()
+		} else {
+			// Разовый запрос из панели. Фоновые проверки остаются выключенными.
+			if err := w.downloadSelection(ctx); err != nil {
+				return ErrPreparation
+			}
+			if err := w.prepare(ctx, w.state.Pending.Destination); err != nil {
+				return ErrPreparation
+			}
+		}
+	}
+	if err != nil && w.checkError == nil && ctx.Err() == nil {
+		return err
+	}
+	return nil
 }
 
 // Preview только для выбора другого канала. Не заменяет ожидающий комплект.
@@ -307,10 +387,12 @@ func (w *Worker) Choose(ctx context.Context, cur Cursor) error {
 	defer w.op.Unlock()
 	h := w.state
 	if cur == (Cursor{}) {
-		if h.Pending == nil {
+		if h.Pending == nil && h.Waiting == "" {
 			return nil
 		}
 		h.Pending, h.Body, h.Signature = nil, nil, nil
+		h.Waiting = ""
+		w.checkFailed, w.checkError = false, nil
 	} else {
 		if cur != w.preview.Cursor() || cur != h.Cursors[cur.Channel] {
 			return errors.New("выбор устарел")
@@ -323,6 +405,7 @@ func (w *Worker) Choose(ctx context.Context, cur Cursor) error {
 			return err
 		}
 		h.Pending = p
+		h.Waiting = ""
 		h.Body, h.Signature = w.preview.SignedPair()
 	}
 	if err := w.commit(ctx, h); err != nil {
@@ -345,6 +428,10 @@ func (w *Worker) check(ctx context.Context) error {
 	if len(w.state.Body) == 0 {
 		return nil
 	}
+	return w.downloadSelection(ctx)
+}
+
+func (w *Worker) downloadSelection(ctx context.Context) error {
 	s, err := w.selection()
 	if err != nil {
 		return err

@@ -17,6 +17,10 @@ import (
 
 func local(en, ru, es string) string {
 	lang, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetUserDefaultUILanguage").Call()
+	return languageText(lang, en, ru, es)
+}
+
+func languageText(lang uintptr, en, ru, es string) string {
 	switch lang & 1023 {
 	case 25:
 		return ru
@@ -24,6 +28,41 @@ func local(en, ru, es string) string {
 		return es
 	}
 	return en
+}
+
+// LaunchMessage оставляет пути и технические подробности в диагностике.
+func LaunchMessage(err error) string {
+	return failureMessage(err, false)
+}
+
+func failureMessage(err error, maintenance bool) string {
+	var issue profileIssue
+	var text string
+	switch {
+	case errors.As(err, &issue):
+		return issue.Error()
+	case errors.Is(err, install.ErrSavedProfile):
+		return profileMessage(err).Error()
+	case errors.Is(err, install.ErrBusy), errors.Is(err, windows.ERROR_SHARING_VIOLATION), errors.Is(err, windows.ERROR_LOCK_VIOLATION):
+		text = local("Day on Display is busy. Close it or wait for setup to finish, then try again.", "Day on Display занят. Закройте приложение или дождитесь завершения установки и повторите попытку.", "Day on Display está ocupado. Cierra la aplicación o espera a que termine la instalación e inténtalo de nuevo.")
+	case errors.Is(err, install.ErrRemoving):
+		text = local("Run Uninstall.exe to finish uninstalling Day on Display.", "Запустите Uninstall.exe, чтобы завершить удаление Day on Display.", "Ejecuta Uninstall.exe para terminar de desinstalar Day on Display.")
+	case errors.Is(err, install.ErrRecovery):
+		text = local("The update was interrupted. Run Uninstall.exe and choose recovery.", "Обновление прервано. Запустите Uninstall.exe и выберите восстановление.", "La actualización se interrumpió. Ejecuta Uninstall.exe y elige la opción de recuperación.")
+	case errors.Is(err, os.ErrPermission):
+		text = local("Check your access to the installation and data folders and try again.", "Проверьте права доступа к папкам программы и данных и повторите попытку.", "Comprueba los permisos de las carpetas de instalación y de datos e inténtalo de nuevo.")
+	case errors.Is(err, windows.ERROR_DISK_FULL):
+		text = local("Free up disk space and try again.", "Освободите место на диске и повторите попытку.", "Libera espacio en el disco e inténtalo de nuevo.")
+	case maintenance:
+		text = local("Could not complete maintenance. Close the app and try again.", "Не удалось завершить обслуживание. Закройте приложение и повторите попытку.", "No se pudo completar la operación. Cierra la aplicación e inténtalo de nuevo.")
+	default:
+		text = local("Day on Display could not start. Check the installation. To repair it, run the installer for the same build.", "Не удалось запустить Day on Display. Проверьте установку. Для ремонта запустите установщик той же сборки.", "No se pudo iniciar Day on Display. Comprueba la instalación. Para repararla, ejecuta el instalador de la misma compilación.")
+	}
+	var code syscall.Errno
+	if errors.As(err, &code) && code != 0 {
+		text += fmt.Sprintf("\n\nWindows (%d)", uint32(code))
+	}
+	return text
 }
 func message(text string, flags uintptr) uintptr {
 	ret, _, _ := windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(text))), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Day on Display"))), flags)
@@ -54,7 +93,7 @@ func Uninstall(root string, args []string) (err error) {
 	if showFailure {
 		defer func() {
 			if err != nil && showFailure {
-				message(local("Could not complete maintenance. Close the app and try again.", "Не удалось завершить обслуживание. Закройте приложение и повторите попытку.", "No se pudo completar la operación. Cierra la aplicación e inténtalo de nuevo.")+"\n"+err.Error(), 16)
+				message(failureMessage(err, true), 16)
 			}
 		}()
 	}

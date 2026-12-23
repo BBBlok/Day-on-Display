@@ -2,6 +2,17 @@ import { messages as editor } from './editor-en.js';
 // Словарь английского интерфейса. Стабильные ключи и параметры подстановки совпадают между языками.
 export const messages = {
   ...editor,
+  "backup.settingsTitle": "Wallpaper settings",
+  "backup.settingsReplace": "This will replace the copy saved during the last recovery.",
+  "backup.settingsMissing": "Previously saved wallpaper settings are missing.",
+  "backup.settingsUnreadable": "The saved wallpaper settings could not be read.",
+  "backup.settingsUnavailable": "Storage is unavailable. Check free disk space and try again.",
+  "backup.settingsScope": "Only wallpaper settings will change. Recent changes may be lost. The original will be kept. Tasks and drafts will stay intact.",
+  "backup.settingsPrevious": "Restore settings from backup",
+  "backup.settingsDefaults": "Use default settings",
+  "backup.settingsFailed": "Could not apply settings safely. Retry recovery.",
+  "backup.settingsUndo": "Undo settings recovery",
+  "backup.settingsUndoHint": "This puts back the original state and reopens the recovery screen. Available until you change settings.",
   "backup.title": "Profile transfer",
   "backup.scope": "Includes preferences and saved wallpaper state. Task Manager data is transferred separately.",
   "backup.export": "Export profile",

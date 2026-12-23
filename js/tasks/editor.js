@@ -17,7 +17,7 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
     dirty = true;
   }
   let state = { status: 'loading', document: null };
-  const clone = notes => notes.map(note => ({ ...note }));
+  const clone = notes => structuredClone(notes);
   const current = () => draft.find(note => note.id === selected);
   const firstVisible = () => draft.find(note => !note.trashed)?.id ?? null;
   const unnamedNew = note => note && note.id === newId && !note.title.trim();

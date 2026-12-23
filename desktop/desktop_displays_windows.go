@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -17,6 +18,9 @@ import (
 )
 
 var enumDisplayDevices = user32.NewProc("EnumDisplayDevicesW")
+var displayConfigSizes = user32.NewProc("GetDisplayConfigBufferSizes")
+var queryDisplayConfig = user32.NewProc("QueryDisplayConfig")
+var displayConfigInfo = user32.NewProc("DisplayConfigGetDeviceInfo")
 var getMonitorDPI = windows.NewLazySystemDLL("shcore.dll").NewProc("GetDpiForMonitor")
 
 const baseWindowsDPI = 96
@@ -47,11 +51,76 @@ type displayTarget struct {
 	Paths []string
 }
 
+// Размеры и порядок полей DISPLAYCONFIG_PATH_INFO и DISPLAYCONFIG_TARGET_DEVICE_NAME
+// из wingdi.h одинаковы на x86, x64 и ARM64. Режимы читать не требуется.
+type displayConfigPath struct {
+	Source  [5]uint32
+	Adapter windows.LUID
+	ID      uint32
+	Rest    [10]uint32
+}
+
+type displayConfigName struct {
+	Type, Size uint32
+	Adapter    windows.LUID
+	ID         uint32
+	Details    [4]uint32
+	Model      [64]uint16
+	Path       [128]uint16
+}
+
+// Сопоставляем имена по пути интерфейса, а не по порядку экранов.
+// Если во время запроса кабель отключён, выбор по EnumDisplayDevices остаётся доступен.
+func displayModels() map[string]string {
+	const active = 2 // QDC_ONLY_ACTIVE_PATHS
+	var n, m uint32
+	if rc, _, _ := displayConfigSizes.Call(active, uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&m))); rc != 0 || n == 0 || m == 0 {
+		return nil
+	}
+	paths := make([]displayConfigPath, n)
+	modes := make([][8]uint64, m) // DISPLAYCONFIG_MODE_INFO
+	if rc, _, _ := queryDisplayConfig.Call(active, uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&paths[0])), uintptr(unsafe.Pointer(&m)), uintptr(unsafe.Pointer(&modes[0])), 0); rc != 0 {
+		return nil
+	}
+	models := make(map[string]string)
+	for _, p := range paths[:n] {
+		info := displayConfigName{Type: 2, Adapter: p.Adapter, ID: p.ID} // DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+		info.Size = uint32(unsafe.Sizeof(info))
+		if rc, _, _ := displayConfigInfo.Call(uintptr(unsafe.Pointer(&info))); rc == 0 {
+			path := strings.ToUpper(windows.UTF16ToString(info.Path[:]))
+			if path != "" {
+				models[path] = windows.UTF16ToString(info.Model[:])
+			}
+		}
+	}
+	return models
+}
+
+var displayModelID = regexp.MustCompile(`^[A-Z]{3}[A-F0-9]{4}$`)
+
+func displayModel(model, label, path string) string {
+	for _, name := range []string{model, label} {
+		name = strings.TrimSpace(name)
+		lower := strings.ToLower(name)
+		if name != "" && !strings.ContainsAny(name, "\\#\r\n") && !strings.Contains(lower, "generic") &&
+			!strings.Contains(lower, "универсальн") && !strings.Contains(lower, "стандартн") && !strings.Contains(lower, "genéric") && !strings.Contains(lower, "pnp") {
+			return name
+		}
+	}
+	if tail, ok := strings.CutPrefix(path, `\\?\DISPLAY#`); ok {
+		if id, _, found := strings.Cut(tail, "#"); found && displayModelID.MatchString(id) {
+			return id
+		}
+	}
+	return ""
+}
+
 func desktopDisplayTargets() ([]displayTarget, error) {
 	monitors, err := listMonitors()
 	if err != nil {
 		return nil, err
 	}
+	models := displayModels()
 	var targets []displayTarget
 	for _, screen := range monitors {
 		target := displayTarget{monitor: screen}
@@ -67,10 +136,11 @@ func desktopDisplayTargets() ([]displayTarget, error) {
 			if device.Flags&1 == 0 { // DISPLAY_DEVICE_ACTIVE
 				continue
 			}
+			path := strings.ToUpper(windows.UTF16ToString(device.Path[:]))
 			if target.Model == "" {
-				target.Model = strings.TrimSpace(windows.UTF16ToString(device.Label[:]))
+				target.Model = displayModel(models[path], windows.UTF16ToString(device.Label[:]), path)
 			}
-			if path := strings.ToUpper(windows.UTF16ToString(device.Path[:])); path != "" {
+			if path != "" {
 				target.Paths = append(target.Paths, path)
 			}
 		}
@@ -200,7 +270,7 @@ func (target displayTarget) label() string {
 		position = windowsText(" · справа", " · right", " · derecha")
 	}
 	name := windowsText("Монитор ", "Monitor ", "Monitor ") + screen
-	if target.Model != "" && !strings.HasPrefix(strings.ToLower(target.Model), "generic ") {
+	if target.Model != "" {
 		name = target.Model + " (" + screen + ")"
 	}
 	return fmt.Sprintf("%s%s · %d×%d", name, position, target.Bounds.Right-target.Bounds.Left, target.Bounds.Bottom-target.Bounds.Top)

@@ -1,3 +1,5 @@
+import { validExtensions } from '../core/extensions.js';
+
 const maxBytes = 6 * 1024 * 1024;
 const id = /^[a-zA-Z0-9_-]{1,100}$/;
 
@@ -9,6 +11,7 @@ function noteIDs(notes) {
         typeof note.title !== 'string' || note.title.length > 500 ||
         typeof note.body !== 'string' || note.body.length > 20000 || typeof note.done !== 'boolean' ||
         (Object.hasOwn(note, 'trashed') && note.trashed !== true) ||
+        (Object.hasOwn(note, 'extensions') && !validExtensions(note.extensions)) ||
         ![note.planned, note.deadline].every(value => value === null || typeof value === 'string' && value.length <= 35)) return null;
     ids.add(note.id);
   }

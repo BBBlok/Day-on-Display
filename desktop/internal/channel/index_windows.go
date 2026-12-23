@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	MaxIndex = 64 << 10
-	MaxSetup = 2 << 30
-	Product  = "day-on-display"
+	IndexSchema = 2
+	MaxEnvelope = 96 << 10
+	MaxIndex    = 64 << 10
+	MaxSetup    = 2 << 30
+	Product     = "day-on-display"
 )
 
 type Index struct {
@@ -32,19 +34,19 @@ type Index struct {
 }
 
 type Release struct {
-	Version       string `json:"version"`
-	Notes         Notes  `json:"notes"`
-	InstallSchema int    `json:"installSchema"`
-	DataSchema    int    `json:"dataSchema"`
-	CEF           string `json:"cef"`
+	// Пока оба канала не готовы, издатель оставляет поле пустым для старых читателей.
+	PreservesExtensions bool   `json:"preservesExtensions,omitempty"`
+	Version             string `json:"version"`
+	InstallSchema       int    `json:"installSchema"`
+	DataSchema          int    `json:"dataSchema"`
+	CEF                 string `json:"cef"`
 	install.Protocol
 	Targets [3]Target `json:"targets"`
 }
 
-type Notes struct {
-	RU string `json:"ru"`
-	EN string `json:"en"`
-	ES string `json:"es"`
+type envelope struct {
+	Payload   []byte `json:"payload"`
+	Signature []byte `json:"signature"`
 }
 
 type Target struct {
@@ -117,6 +119,20 @@ func setupURL(origin, version, arch string) string {
 	return origin + "/releases/download/v" + version + "/Day-on-Display-Setup-" + arch + ".exe"
 }
 
+// VerifyEnvelope принимает единый файл. Подписан только payload. В кеше
+// сохраняем декодированные байты и подпись, чтобы не дублировать Base64.
+func (v Verifier) VerifyEnvelope(channel string, previous Cursor, raw []byte) (Verified, error) {
+	var e envelope
+	if len(raw) > MaxEnvelope || json.Unmarshal(raw, &e) != nil || len(e.Payload) > MaxIndex || len(e.Signature) != ed25519.SignatureSize {
+		return Verified{}, ErrSignature
+	}
+	canonical, err := json.Marshal(e)
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return Verified{}, ErrSignature
+	}
+	return v.Verify(channel, previous, e.Payload, e.Signature)
+}
+
 // Verify принимает только один формат сериализации. Обратное кодирование
 // исключает дубликаты, лишние поля, алиасы регистра и усечённые массивы.
 func (v Verifier) Verify(channel string, previous Cursor, body, sig []byte) (Verified, error) {
@@ -134,14 +150,14 @@ func (v Verifier) Verify(channel string, previous Cursor, body, sig []byte) (Ver
 // Новые загрузки дополнительно ограничены нижней границей сборки в Verify.
 func (v Verifier) verifyPair(channel string, previous Cursor, body, sig []byte) (Verified, error) {
 	if !v.canVerify() || !validChannel(channel) || len(body) > MaxIndex || len(sig) != ed25519.SignatureSize || !ed25519.Verify(v.key, body, sig) {
-		return Verified{}, errors.New("не подтверждена подпись индекса")
+		return Verified{}, ErrSignature
 	}
 	var i Index
 	if err := json.Unmarshal(body, &i); err != nil {
 		return Verified{}, err
 	}
 	canonical, err := json.Marshal(i)
-	if err != nil || !bytes.Equal(body, canonical) || i.Schema != 1 || i.Product != Product || i.Channel != channel || i.Revision == 0 {
+	if err != nil || !bytes.Equal(body, canonical) || i.Schema != IndexSchema || i.Product != Product || i.Channel != channel || i.Revision == 0 {
 		return Verified{}, errors.New("неверный формат, продукт или канал индекса")
 	}
 	current := Cursor{channel, i.Revision, sha256.Sum256(body)}
@@ -156,6 +172,7 @@ func (v Verifier) verifyPair(channel string, previous Cursor, body, sig []byte) 
 	return Verified{source: v, index: i, cursor: current, body: bytes.Clone(body), signature: bytes.Clone(sig)}, nil
 }
 
+var ErrSignature = errors.New("не подтверждена подпись индекса")
 var ErrIncompatible = errors.New("несовместимая версия, установка или профиль")
 
 func (v Verifier) parseVersion(raw string) (productversion.Version, error) {
@@ -167,13 +184,8 @@ func (v Verifier) parseVersion(raw string) (productversion.Version, error) {
 
 func (v Verifier) validate(channel string, r Release) error {
 	version, err := v.parseVersion(r.Version)
-	if err != nil || version.Channel != channel || r.DataSchema != 1 || r.InstallSchema != 1 || !r.Protocol.Supported() || r.CEF != v.cef {
+	if err != nil || version.Channel != channel || r.PreservesExtensions && r.Version == "0.0.1-dev.1" || r.DataSchema != 1 || r.InstallSchema != 1 || !r.Protocol.Supported() || r.CEF != v.cef {
 		return ErrIncompatible
-	}
-	for _, s := range []string{r.Notes.RU, r.Notes.EN, r.Notes.ES} {
-		if strings.TrimSpace(s) == "" || len(s) > 8192 {
-			return errors.New("неверное описание выпуска")
-		}
 	}
 	for n, arch := range []string{"x64", "x86", "arm64"} {
 		t := r.Targets[n]

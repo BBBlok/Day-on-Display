@@ -10,7 +10,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var errBusy = errors.New("установка занята")
+var ErrBusy = errors.New("установка занята")
+var ErrRemoving = errors.New("завершите удаление через Uninstall.exe")
+var ErrRecovery = errors.New("нужно восстановление обновления")
+var ErrSavedProfile = errors.New("не удалось подтвердить сохранённый профиль")
 
 func contains(base, path string) bool {
 	rel, err := filepath.Rel(base, path)
@@ -92,7 +95,7 @@ func service(root string, args []string, u Updater) error {
 		if err := held(root, args[1], args[2]); err != nil {
 			return err
 		}
-		return initialize(root, args[3] == "1", args[4] == "1")
+		return initialize(root, args[3] == "1", args[4] == "1", true)
 	}
 	if args[0] != "--maintenance" {
 		return errors.New("неверная операция")
@@ -148,7 +151,7 @@ func service(root string, args []string, u Updater) error {
 	if _, e := os.Lstat(filepath.Join(root, "switch.json")); !os.IsNotExist(e) {
 		rescue, ok := u.(interface{ RepairPending(Record, string) error })
 		if args[1] != "repair" || !ok || e != nil {
-			return errors.New("нужно восстановление обновления")
+			return ErrRecovery
 		}
 		if err = rescue.RepairPending(r, args[4]); err != nil {
 			return err

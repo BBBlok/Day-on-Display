@@ -113,7 +113,7 @@ function RunTool(Path, Args: String): Boolean;
 var Code: Integer;
 begin
   Result := Exec(Path, Args, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
-  Log('Day on Display: ' + Args + ', code=' + IntToStr(Code));
+  Log('Day on Display: ' + ExtractFileName(Path) + ', code=' + IntToStr(Code));
 end;
 
 function Acquire: String;

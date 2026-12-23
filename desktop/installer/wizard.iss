@@ -94,7 +94,7 @@ procedure Press(Sender: TObject);
 begin
   if not Live or not VisibleSlide or ((LastPress <> 0) and (Tick - LastPress < 400)) then Exit;
   LastPress := Tick;
-  { Назад можно вернуться и в течение последних шести секунд. }
+  { Назад можно вернуться и в течение последних пяти секунд. }
   if (Sender = ForwardButton) and ((Seen and (1 shl (Slide - 1))) = 0) then Exit;
   if (Sender = Previous) and (Slide > 1) then Slide := Slide - 1
   else if (Sender = ForwardButton) and (Slide < SlideCount) then Slide := Slide + 1
@@ -145,23 +145,21 @@ procedure MakeSlides(Parent: TWinControl; Y: Integer);
 var Width, Gap, Height: Integer;
 begin
   Gap := ScaleX(8);
-  Height := Parent.ClientWidth * 184 div 480;
-  if Height > Parent.ClientHeight - Y - ScaleY(35) then
-    Height := Parent.ClientHeight - Y - ScaleY(35);
-  Width := Height * 480 div 184;
+  Height := Parent.ClientWidth * 200 div 480;
+  if Height > Parent.ClientHeight - Y - ScaleY(61) then
+    Height := Parent.ClientHeight - Y - ScaleY(61);
+  Width := Height * 480 div 200;
   Picture := TBitmapImage.Create(Parent);
   Picture.Parent := Parent;
   Picture.Stretch := True;
-  Picture.SetBounds((Parent.ClientWidth - Width) div 2, Y, Width, Height);
-  { Английское название в верхней части кадра доступно и как текст. }
+  Picture.SetBounds((Parent.ClientWidth - Width) div 2, Y + ScaleY(26), Width, Height);
+  { Заголовок на языке мастера выводится над снимком приложения. }
   Heading := TNewStaticText.Create(Parent);
   Heading.Parent := Parent;
   Heading.ShowAccelChar := False;
-  Heading.Color := $2B1810;
-  Heading.Font.Color := clWhite;
   Heading.Font.Style := [fsBold];
-  Heading.SetBounds(Picture.Left + ScaleX(14), Y + ScaleY(6), Width - ScaleX(28), ScaleY(20));
-  Y := Y + Height + ScaleY(8);
+  Heading.SetBounds(Picture.Left, Y, Width, ScaleY(20));
+  Y := Picture.Top + Height + ScaleY(8);
   Width := (Parent.ClientWidth - Gap) div 2;
   Previous := Button(Parent, 0, Y, Width, CustomMessage('Back'));
   ForwardButton := Button(Parent, Width + Gap, Y, Width, CustomMessage('Next'));

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -63,6 +64,37 @@ var (
 	errCEFMonitorChanged = errors.New("выбран другой монитор для CEF")
 	errCEFStartupTimeout = errors.New("CEF не подтвердил готовность")
 )
+
+// На экран передаём только подготовленный текст. Обёртки ошибок и пути
+// остаются в диагностике, даже если CEF вернул сразу несколько ошибок.
+type hostNotice struct{ error }
+
+func (n hostNotice) Unwrap() error { return n.error }
+
+func hostErrorText(err error, wallpaper bool) string {
+	var notice hostNotice
+	var code syscall.Errno
+	switch {
+	case errors.As(err, &notice):
+		return notice.Error()
+	case errors.Is(err, errCEFStartupTimeout):
+		return windowsText("Истекло время запуска обоев", "Wallpaper startup timed out", "Se agotó el tiempo de inicio del fondo")
+	case errors.Is(err, errCEFRendererLost):
+		return windowsText("Процесс отрисовки CEF завершился", "The CEF renderer stopped", "El proceso de renderizado de CEF se detuvo")
+	case errors.Is(err, errSurfaceLost):
+		return windowsText("Слой обоев Windows недоступен", "The Windows wallpaper layer is unavailable", "La capa del fondo de Windows no está disponible")
+	case errors.Is(err, errDesktopNotReady):
+		return windowsText("Рабочий стол Windows ещё не готов", "The Windows desktop is not ready yet", "El escritorio de Windows aún no está listo")
+	}
+	text := windowsText("Не удалось запустить Day on Display", "Day on Display could not start", "No se pudo iniciar Day on Display")
+	if wallpaper {
+		text = windowsText("Ошибка показа обоев", "Could not display the wallpaper", "No se pudo mostrar el fondo")
+	}
+	if errors.As(err, &code) && code != 0 {
+		text += fmt.Sprintf(windowsText(" (код Windows %d)", " (Windows code %d)", " (código de Windows %d)"), code)
+	}
+	return text
+}
 
 func cefProbePipe(inheritRead bool) (read, write *os.File, err error) {
 	var r, w windows.Handle
@@ -440,7 +472,7 @@ func cefSceneSignal(raw string) string {
 func cefLoadFailure(event string) error {
 	if raw, ok := strings.CutPrefix(event, "load-error "); ok {
 		if code, err := strconv.ParseInt(raw, 10, 32); err == nil && code < 0 && code != -3 { // ERR_ABORTED
-			return fmt.Errorf("не загрузился главный документ CEF, код %d", code)
+			return hostNotice{fmt.Errorf(windowsText("Не загрузился главный документ CEF, код %d", "The main CEF document failed to load, code %d", "No se pudo cargar el documento principal de CEF, código %d"), code)}
 		}
 	}
 	return nil
@@ -582,7 +614,7 @@ func (probe *cefProbe) supervise(ctx context.Context) {
 	} else {
 		probe.logLifecycle(fmt.Sprintf("exit=%d", code))
 		if code != 0 && !(probe.forced && code == 90) {
-			probe.result = errors.Join(probe.result, fmt.Errorf("CEF завершился с кодом %d", code))
+			probe.result = errors.Join(probe.result, hostNotice{fmt.Errorf(windowsText("CEF завершился с кодом %d", "CEF exited with code %d", "CEF terminó con el código %d"), code)})
 		}
 	}
 	deadline := time.Now().Add(time.Second)
@@ -1477,7 +1509,7 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 		case *mode == "desktop" && *profile == "" && *nativeData == "":
 			local := os.Getenv("LOCALAPPDATA")
 			if !filepath.IsAbs(local) {
-				return errors.New("Windows не предоставила каталог LOCALAPPDATA")
+				return hostNotice{errors.New(windowsText("Windows не предоставила каталог LOCALAPPDATA", "Windows did not provide the LOCALAPPDATA folder", "Windows no proporcionó la carpeta LOCALAPPDATA"))}
 			}
 			root := filepath.Join(local, "Day on Display")
 			*profile = filepath.Join(root, "CEF Profile")
@@ -1542,9 +1574,9 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 					}
 					time.Sleep(50 * time.Millisecond)
 				}
-				return errors.New("Day on Display уже запускается. Панель пока недоступна")
+				return hostNotice{errors.New(windowsText("Day on Display уже запускается. Панель пока недоступна", "Day on Display is starting. The panel is not available yet", "Day on Display se está iniciando. El panel aún no está disponible"))}
 			}
-			return errors.New("Day on Display уже запущен с этим профилем")
+			return hostNotice{errors.New(windowsText("Day on Display уже запущен с этим профилем", "Day on Display is already running with this profile", "Day on Display ya está en ejecución con este perfil"))}
 		}
 		defer windows.CloseHandle(lock)
 	}
@@ -1610,20 +1642,30 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 		return err
 	}
 	if installedHost && filepath.Base(profileDir) == "CEF Profile" && *nativeData == filepath.Join(filepath.Dir(profileDir), "Tasks") {
-		seal, e := channel.BeginProfile(filepath.Dir(profileDir), filepath.Dir(packageDir), &openProfile)
+		profileLock, e := install.LockProfile(filepath.Dir(profileDir))
 		if e == nil {
-			defer func() {
-				if liveJobs.Load() == 0 && !unsafeExit.Load() && profileSettled.Load() {
-					if e := seal(); e != nil {
-						log.Print("Профиль не подтверждён: ", e)
-					} else {
-						sealed = true
-					}
-				}
-			}()
-		} else {
-			log.Print("Переход версии недоступен: ", e)
+			defer windows.CloseHandle(profileLock)
 		}
+		var seal func() error
+		if e == nil {
+			seal, e = channel.OpenSession(filepath.Dir(profileDir), filepath.Dir(packageDir), &openProfile, challenge == "")
+		}
+		if e != nil {
+			problem := channel.ProfileProblem(e)
+			if logon && challenge == "" {
+				messageBox.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(problem.Error()))), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Day on Display"))), 0x30)
+			}
+			return hostNotice{problem}
+		}
+		defer func() {
+			if liveJobs.Load() == 0 && !unsafeExit.Load() && profileSettled.Load() {
+				if e := seal(); e != nil {
+					log.Print("Профиль не подтверждён: ", e)
+				} else {
+					sealed = true
+				}
+			}
+		}()
 	}
 	marker := filepath.Join(profileDir, "dod-cef-probe.profile")
 	if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
@@ -1632,7 +1674,7 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 			return err
 		}
 		if len(contents) != 0 {
-			return errors.New("каталог профиля должен быть пустым или созданным этой пробой")
+			return hostNotice{errors.New(windowsText("Папка профиля занята неизвестными файлами. Сохраните её содержимое", "The profile folder contains unrecognized files. Keep its contents", "La carpeta del perfil contiene archivos desconocidos. Conserva su contenido"))}
 		}
 		if err := os.WriteFile(marker, []byte("Day on Display CEF probe\n"), 0600); err != nil {
 			return err
@@ -1719,7 +1761,10 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 			session.waitUpdates()
 		}()
 	}
-	if *nativeData != "" {
+	if installedHost && openProfile.Directory != "" && !openProfile.Clean {
+		bridge.state.Store(apiOffline)
+		close(bridge.firstAttempt)
+	} else if *nativeData != "" {
 		done := make(chan struct{})
 		go func() { defer close(done); bridge.runStore(ctx) }()
 		defer func() { stop(); <-done }()
@@ -1878,7 +1923,7 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 			} else {
 				log.Printf("Повтор сцены CEF (%d/%d): %v", recovery.attempts, maxCEFRecoveries, err)
 			}
-			session.setWallpaper(wallpaperStatus{state: "recovering", detail: err.Error(), attempt: generation})
+			session.setWallpaper(wallpaperStatus{state: "recovering", detail: hostErrorText(err, true), attempt: generation})
 			until = time.Now().Add(time.Second)
 		} else {
 			log.Print(err)
@@ -1886,7 +1931,7 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 				return err
 			}
 			av.allowMedia("сцена завершилась с ошибкой")
-			session.setWallpaper(wallpaperStatus{state: "error", detail: err.Error() + windowsText(". Повторите запуск из трея", ". Retry from the system tray", ". Vuelve a intentarlo desde la bandeja del sistema"), attempt: generation})
+			session.setWallpaper(wallpaperStatus{state: "error", detail: hostErrorText(err, true) + windowsText(". Повторите запуск из трея", ". Retry from the system tray", ". Vuelve a intentarlo desde la bandeja del sistema"), attempt: generation})
 		}
 		pumpDesktopMessages(ctx, stop, until, session.retryRequested)
 		if session.retryRequested() {
@@ -1946,7 +1991,7 @@ func main() {
 		}
 		fmt.Fprintln(os.Stderr, err)
 		if (cefCandidate || cefDefaultProfile != "") && len(os.Args) == 1 {
-			messageBox.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(err.Error()))),
+			messageBox.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(hostErrorText(err, false)))),
 				uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Day on Display CEF"))), 0x10)
 		}
 		os.Exit(1)

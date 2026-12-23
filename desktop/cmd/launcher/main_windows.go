@@ -33,13 +33,16 @@ func main() {
 	if err == nil {
 		return
 	}
+	if errors.Is(err, channel.ErrNotesHandled) {
+		os.Exit(1)
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		os.Exit(exit.ExitCode())
 	}
 	fmt.Fprintln(os.Stderr, err)
-	if len(os.Args) == 1 && !strings.EqualFold(filepath.Base(exe), install.Uninstall) {
-		windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(err.Error()))), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Day on Display"))), 0x10)
+	if (len(os.Args) == 1 || install.Background(os.Args[1:]) && errors.Is(err, install.ErrSavedProfile)) && !strings.EqualFold(filepath.Base(exe), install.Uninstall) {
+		windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(channel.LaunchMessage(err)))), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Day on Display"))), 0x10)
 	}
 	os.Exit(1)
 }

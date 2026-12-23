@@ -32,19 +32,20 @@ func (p Protocol) Supported() bool { return p == (Protocol{2, 1}) }
 
 type Record struct {
 	Protocol
-	Schema        int    `json:"schema"`
-	ID            string `json:"id"`
-	SID           string `json:"sid"`
-	Root          string `json:"root"`
-	Architecture  string `json:"architecture"`
-	Version       string `json:"version"`
-	Channel       string `json:"channel"`
-	PayloadHash   string `json:"payloadSha256"`
-	LauncherHash  string `json:"launcherSha256"`
-	LauncherBytes int64  `json:"launcherBytes"`
-	OriginalHash  string `json:"originalSha256,omitempty"`
-	AutoCheck     bool   `json:"autoCheck"`
-	AutoInstall   bool   `json:"autoInstall"`
+	Schema         int    `json:"schema"`
+	ID             string `json:"id"`
+	SID            string `json:"sid"`
+	Root           string `json:"root"`
+	Architecture   string `json:"architecture"`
+	Version        string `json:"version"`
+	Channel        string `json:"channel"`
+	PayloadHash    string `json:"payloadSha256"`
+	LauncherHash   string `json:"launcherSha256"`
+	LauncherBytes  int64  `json:"launcherBytes"`
+	OriginalHash   string `json:"originalSha256,omitempty"`
+	ProfilePending bool   `json:"profilePending,omitempty"`
+	AutoCheck      bool   `json:"autoCheck"`
+	AutoInstall    bool   `json:"autoInstall"`
 }
 
 type entryFile struct {
@@ -292,7 +293,7 @@ func UpdateRecord(root, version string) (Record, error) {
 	return r, nil
 }
 
-func initialize(root string, check, automatic bool) error {
+func initialize(root string, check, automatic, fresh bool) error {
 	path := filepath.Join(root, "install.json")
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("установка уже существует либо недоступна")
@@ -308,6 +309,7 @@ func initialize(root string, check, automatic bool) error {
 	}
 	r.Schema, r.ID, r.Protocol = 1, rand.Text(), Protocol{2, m.Schema}
 	r.Version, r.Channel = m.Version, m.Channel
+	r.ProfilePending = fresh
 	r.AutoCheck, r.AutoInstall = check, check && automatic
 	if !r.Protocol.Supported() || !m.validVersion() {
 		return errors.New("неподдерживаемая опись или версия")
@@ -325,13 +327,16 @@ func initialize(root string, check, automatic bool) error {
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return err
+		return errors.Join(err, os.Remove(filepath.Join(root, "logon.json")))
 	}
-	defer f.Close()
-	if err = json.NewEncoder(f).Encode(r); err != nil {
-		return err
+	if err = json.NewEncoder(f).Encode(r); err == nil {
+		err = f.Sync()
 	}
-	return f.Sync()
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		return errors.Join(err, os.Remove(path), os.Remove(filepath.Join(root, "logon.json")))
+	}
+	return nil
 }
 
 // В протоколе 1 восстанавливаем только подтверждённую A между двумя

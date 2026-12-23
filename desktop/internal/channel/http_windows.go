@@ -2,7 +2,6 @@ package channel
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"io"
 	"net/http"
@@ -80,28 +79,16 @@ func (v Verifier) Fetch(ctx context.Context, channel string, previous Cursor) (V
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var pair [2][]byte
-	for n, ext := range []string{".json", ".sig"} {
-		limit := int64(MaxIndex)
-		if n == 1 {
-			limit = ed25519.SignatureSize
-		}
-		err := v.get(ctx, v.indices+"/channels/"+channel+ext, "", limit, func(r io.Reader) error {
-			b, err := io.ReadAll(r)
-			if err != nil {
-				return err
-			}
-			if int64(len(b)) > limit {
-				return errors.New("превышен размер ответа")
-			}
-			pair[n] = b
-			return nil
-		})
-		if err != nil {
-			return Verified{}, err
-		}
+	var raw []byte
+	err := v.get(ctx, v.indices+"/channels/"+channel+".json", "", MaxEnvelope, func(r io.Reader) error {
+		var err error
+		raw, err = io.ReadAll(r)
+		return err
+	})
+	if err != nil {
+		return Verified{}, err
 	}
-	return v.Verify(channel, previous, pair[0], pair[1])
+	return v.VerifyEnvelope(channel, previous, raw)
 }
 
 // Download записывает только во временный приёмник. После любой ошибки

@@ -99,6 +99,11 @@ func Lock(root string) (windows.Handle, error) {
 	return exclusive(filepath.Join(root, "install.lock"), windows.OPEN_ALWAYS)
 }
 
+// Общие данные могут открывать разные установки из разных каталогов.
+func LockProfile(data string) (windows.Handle, error) {
+	return exclusive(filepath.Join(data, "profile-session.lock"), windows.OPEN_ALWAYS)
+}
+
 func handoff(cmd *exec.Cmd, h windows.Handle) error { return StartOwned(cmd, h) }
 func StartOwned(cmd *exec.Cmd, h windows.Handle, extra ...syscall.Handle) error {
 	if err := windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {

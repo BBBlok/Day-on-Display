@@ -69,6 +69,9 @@ func (bridge *cefTasksBridge) runStore(ctx context.Context) {
 		if err == nil {
 			defer store.Close()
 			defer bridge.store.Store(nil)
+			if err := store.RefreshBackup(); err != nil {
+				log.Print("CEF: не удалось синхронизировать копии заметок")
+			}
 			_, _ = store.Read()
 			bridge.store.Store(store)
 			close(bridge.storeReady)

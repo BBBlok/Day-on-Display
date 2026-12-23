@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"golang.org/x/sys/windows"
 )
 
 // Snapshot — последнее подтверждённое чтение или запись. Missing отличает
@@ -26,15 +28,19 @@ type State struct {
 
 // Store удерживает право владения каталогом от Open до Close.
 type Store struct {
-	mu      sync.Mutex
-	dir     string
-	owner   directoryOwner
-	closed  bool
-	state   State
-	watches map[chan State]struct{}
+	expected bool
+	mu       sync.Mutex
+	dir      string
+	owner    directoryOwner
+	closed   bool
+	state    State
+	watches  map[chan State]struct{}
 }
 
-func Open(directory string) (*Store, error) {
+func Open(directory string) (*Store, error) { return OpenExpected(directory, false) }
+
+// OpenExpected отличает потерю обоих документов от первой установки по записи прошлого сеанса.
+func OpenExpected(directory string, expected bool) (*Store, error) {
 	if directory == "" {
 		return nil, errors.New("каталог заметок должен быть указан явно")
 	}
@@ -46,7 +52,7 @@ func Open(directory string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{dir: canonical, owner: owner, watches: make(map[chan State]struct{})}, nil
+	return &Store{expected: expected, dir: canonical, owner: owner, watches: make(map[chan State]struct{})}, nil
 }
 
 func (store *Store) Close() error {
@@ -102,11 +108,23 @@ func (store *Store) publish(state State) {
 func (store *Store) Read() (Snapshot, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	return store.read(false)
+	if _, err := store.read(false); err != nil {
+		return Snapshot{}, err
+	}
+	return store.state.Snapshot, nil
 }
 
 // CheckTransition сверяет область черновика и проверяет ключи до нормализации JSON.
 func (store *Store) CheckTransition(editorScope string) error {
+	return store.checkTransition(editorScope, false)
+}
+
+// CheckExtendedTransition допустим только для сборок, сохраняющих extensions.
+func (store *Store) CheckExtendedTransition(editorScope string) error {
+	return store.checkTransition(editorScope, true)
+}
+
+func (store *Store) checkTransition(editorScope string, extended bool) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	key, err := ProfileKey(store.dir)
@@ -116,36 +134,54 @@ func (store *Store) CheckTransition(editorScope string) error {
 	if key != editorScope {
 		return errors.New("изменился путь к задачам и области черновика")
 	}
-	_, err = store.read(true)
+	doc, err := store.read(true)
+	if err == nil && !extended && len(doc.extensions) != 0 {
+		return errors.New("целевая версия не сохраняет расширения задач")
+	}
 	return err
 }
 
-func (store *Store) read(strict bool) (Snapshot, error) {
+func (store *Store) read(strict bool) (document, error) {
 	if store.closed {
-		return Snapshot{}, ErrClosed
+		return document{}, ErrClosed
 	}
-	data, err := os.ReadFile(filepath.Join(store.dir, "notes.json"))
+	data, _, err := readFile(filepath.Join(store.dir, "notes.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		result := Snapshot{JSON: emptyDocument, Missing: true}
-		store.publish(State{Snapshot: result, HasSnapshot: true})
-		return result, nil
+		_, err = os.Lstat(filepath.Join(store.dir, backupFile))
+		if os.IsNotExist(err) {
+			if !store.expected && (!store.state.HasSnapshot || store.state.Snapshot.Missing) {
+				result := Snapshot{JSON: emptyDocument, Missing: true}
+				store.publish(State{Snapshot: result, HasSnapshot: true})
+				return document{json: emptyDocument}, nil
+			}
+			err = nil
+		}
 	}
 	if err != nil {
 		state := store.state
+		if errors.Is(err, ErrTooLarge) {
+			state.Error = ErrTooLarge.Code
+			store.publish(state)
+			return document{}, ErrTooLarge
+		}
 		state.Error = ErrRead.Code
 		store.publish(state)
-		return Snapshot{}, fmt.Errorf("%w: %v", ErrRead, err)
+		return document{}, fmt.Errorf("%w: %v", ErrRead, err)
 	}
 	doc, err := parseNotes(data, strict)
 	if err != nil {
+		failure := ErrCorrupt
+		if unknownDocument(data) {
+			failure = ErrInvalidDocument
+		}
 		state := store.state
-		state.Error = ErrCorrupt.Code
+		state.Error = failure.Code
 		store.publish(state)
-		return Snapshot{}, ErrCorrupt
+		return document{}, failure
 	}
 	result := Snapshot{JSON: doc.json, Revision: doc.revision}
 	store.publish(State{Snapshot: result, HasSnapshot: true})
-	return result, nil
+	return doc, nil
 }
 
 func (store *Store) Save(raw []byte) (Snapshot, error) {
@@ -158,32 +194,49 @@ func (store *Store) Save(raw []byte) (Snapshot, error) {
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	current, err := store.read(false)
+	current, err := store.read(true)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if incoming.revision != current.Revision {
+	if incoming.revision != current.revision {
 		return Snapshot{}, ErrConflict
 	}
-	if current.Revision == maxRevision {
+	if current.revision == maxRevision {
 		return Snapshot{}, ErrExhausted
 	}
-	body, err := incoming.next()
+	body, err := incoming.next(current)
 	if err != nil {
 		return Snapshot{}, err
 	}
+	if changed, err := store.reconcile(current, nil); err != nil {
+		return Snapshot{}, err
+	} else if changed {
+		return Snapshot{}, ErrConflict
+	}
 	if err := store.commit(body); err != nil {
-		state := store.state
-		state.Error = ErrWrite.Code
-		store.publish(state)
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrWrite, err)
 	}
-	result := Snapshot{JSON: body, Revision: current.Revision + 1}
+	result := Snapshot{JSON: body, Revision: current.revision + 1}
 	store.publish(State{Snapshot: result, HasSnapshot: true})
 	return result, nil
 }
 
 func (store *Store) commit(body string) error {
+	return store.commitWith(body, stageNotes)
+}
+
+func (store *Store) commitWith(body string, stage func(string, string) (string, error)) (failure error) {
+	defer func() {
+		if failure == nil {
+			return
+		}
+		// Ошибка могла произойти после фиксации основной редакции.
+		// Подписчикам нужна фактическая ревизия вместе с ошибкой сохранения.
+		_, _ = store.read(true)
+		state := store.state
+		state.Error = ErrWrite.Code
+		store.publish(state)
+	}()
 	if err := os.MkdirAll(store.dir, 0700); err != nil {
 		return err
 	}
@@ -194,24 +247,56 @@ func (store *Store) commit(body string) error {
 	if current != store.dir {
 		return errors.New("изменился канонический путь каталога заметок")
 	}
-	staged, err := stageNotes(store.dir, body)
+	staged, err := stage(store.dir, body)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(staged)
-	return replaceNotes(staged, filepath.Join(store.dir, "notes.json"))
+	copyPath, err := stage(store.dir, body)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(copyPath)
+	target := filepath.Join(store.dir, backupFile)
+	// Проверяем возможность замены занятой копии до изменения основного файла.
+	name, err := windows.UTF16PtrFromString(extendedPath(target))
+	if err != nil {
+		return err
+	}
+	hold, err := windows.CreateFile(name, windows.DELETE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err == nil {
+		if err = windows.CloseHandle(hold); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return err
+	}
+	// Если процесс прервётся между заменами, актуальный документ останется
+	// в notes.json. RefreshBackup догонит его при следующем запуске.
+	if err := replaceNotes(staged, filepath.Join(store.dir, "notes.json")); err != nil {
+		return err
+	}
+	return replaceNotes(copyPath, target)
 }
 
 func stageNotes(directory, body string) (string, error) {
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, []byte(body), "", "  "); err != nil {
+		return "", err
+	}
+	pretty.WriteByte('\n')
+	if pretty.Len() > 2*MaxBytes {
+		return stageBytes(directory, []byte(body))
+	}
+	return stageBytes(directory, pretty.Bytes())
+}
+
+func stageBytes(directory string, data []byte) (string, error) {
 	file, err := os.CreateTemp(directory, ".notes-*.tmp")
 	if err != nil {
 		return "", err
 	}
-	var pretty bytes.Buffer
-	if err = json.Indent(&pretty, []byte(body), "", "  "); err == nil {
-		pretty.WriteByte('\n')
-		_, err = file.Write(pretty.Bytes())
-	}
+	_, err = file.Write(data)
 	if err == nil {
 		err = file.Sync()
 	}

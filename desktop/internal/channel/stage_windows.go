@@ -242,6 +242,10 @@ func (w *Worker) Prepare(parent context.Context, expected Cursor) error {
 	if !w.current.AutoCheck {
 		return errors.New("автоматическая подготовка отключена")
 	}
+	return w.prepare(ctx, expected)
+}
+
+func (w *Worker) prepare(ctx context.Context, expected Cursor) error {
 	_, s, exe, err := w.downloaded(ctx, expected)
 	if err != nil {
 		return err

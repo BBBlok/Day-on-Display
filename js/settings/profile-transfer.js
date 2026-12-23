@@ -8,18 +8,36 @@ export function profileTransferControls({ I, controls, profileTransfer, restoreS
   const load = h('button', 's-mini', { type: 'button' }, message('backup.choose'));
   const confirm = h('button', 's-mini', { type: 'button', hidden: '', 'data-profile-apply': '' }, message('backup.apply'));
   const notice = h('p', 's-note', { role: 'status' });
+  const recovery = [];
+  try {
+    const undo = profileTransfer.settingsUndo?.();
+    if (undo) {
+      const button = h('button', 's-mini', { type: 'button' }, message('backup.settingsUndo'));
+      button.addEventListener('click', () => {
+        try { undo(); }
+        catch (_) { status = 'backup.settingsFailed'; update(); }
+      });
+      recovery.push(h('p', 's-note', null, message('backup.settingsUndoHint')), button);
+    }
+  } catch (_) { /* Повреждённую копию не применяем. */ }
   let status = restoreStatus;
   let candidate = null;
   let generation = 0;
   let applying = false;
 
   function update() {
+    if (recovery.length) {
+      try {
+        if (!profileTransfer.settingsUndo()) recovery.splice(0).forEach(el => el.remove());
+      } catch (_) { recovery.splice(0).forEach(el => el.remove()); }
+    }
     notice.textContent = applying ? t('backup.applying')
       : candidate ? t('backup.confirm', { name: candidate.name })
       : status ? t(status) : '';
     confirm.hidden = !candidate;
     confirm.disabled = load.disabled = applying;
   }
+  if (recovery.length) window.addEventListener('dod-settings-saved', update);
   syncers.push(update);
   save.addEventListener('click', async () => {
     save.disabled = true;
@@ -78,5 +96,6 @@ export function profileTransferControls({ I, controls, profileTransfer, restoreS
     h('p', 's-note', null, message('backup.scope')),
     h('div', 's-inline', null, [save, load, confirm, file]),
     notice,
+    ...recovery,
   ];
 }

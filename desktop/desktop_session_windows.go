@@ -19,7 +19,7 @@ type wallpaperStatus struct {
 func (s *desktopSession) requestUpdate(ctx context.Context, b *cefTasksBridge, logon bool, id string) {
 	s.mu.Lock()
 	w := s.worker.Load()
-	if w == nil || s.exitPending || s.exiting || s.updates.busy || s.updates.preview != nil {
+	if w == nil || s.exitPending || s.exiting || s.updates.busy {
 		s.mu.Unlock()
 		return
 	}

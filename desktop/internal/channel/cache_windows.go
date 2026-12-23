@@ -24,6 +24,7 @@ type history struct {
 	Body, Signature  []byte
 	Attempt, Success time.Time
 	Rejected         map[string]string `json:",omitempty"`
+	Waiting          string            `json:",omitempty"`
 	Stage            *Preparation      `json:",omitempty"`
 }
 
@@ -157,6 +158,9 @@ func (c cache) readHistory(id, name string) (history, error) {
 	}
 	if p := h.Pending; p != nil && (!validChannel(p.Channel) || !validChannel(p.Destination.Channel)) {
 		return history{}, errors.New("неизвестный канал перехода")
+	}
+	if h.Waiting != "" && (!validChannel(h.Waiting) || h.Pending != nil || h.Stage != nil || len(h.Body) != 0 || len(h.Signature) != 0) {
+		return history{}, errors.New("некорректное ожидание канала")
 	}
 	if h.Stage != nil && !validChannel(h.Stage.Cursor.Channel) {
 		return history{}, errors.New("неизвестный канал подготовки")

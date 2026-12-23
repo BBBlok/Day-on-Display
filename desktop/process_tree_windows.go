@@ -167,7 +167,8 @@ func renderProcesses(host int, rows []processRow, incomplete bool) string {
 	if incomplete {
 		prefix = "≥"
 	}
-	fmt.Fprintf(&out, "Day on Display (%s%d)  ·  PID %d  ·  %s\r\n%s × %s%d  ·  CEF Bootstrap Application\r\nВсе ветки этого экземпляра · обновление каждые 2 с", prefix, total, host, install.Exe, install.CEFExe, prefix, total-1)
+	fmt.Fprintf(&out, "Day on Display (%s%d)  ·  PID %d  ·  %s\r\n%s × %s%d  ·  CEF Bootstrap Application\r\n%s", prefix, total, host, install.Exe, install.CEFExe, prefix, total-1,
+		windowsText("Все ветки этого экземпляра · обновление каждые 2 с", "All processes for this instance · updated every 2 seconds", "Procesos de esta instancia · se actualizan cada 2 segundos"))
 	branch := func(last bool) string {
 		if last {
 			return "└─ "
@@ -180,7 +181,7 @@ func renderProcesses(host int, rows []processRow, incomplete bool) string {
 		if r.pid != 0 {
 			fmt.Fprintf(&out, "  ·  PID %d", r.pid)
 		} else {
-			out.WriteString("  ·  завершается")
+			out.WriteString("  ·  " + windowsText("завершается", "exiting", "cerrando"))
 		}
 		indent := "│  "
 		if last {
@@ -191,7 +192,7 @@ func renderProcesses(host int, rows []processRow, incomplete bool) string {
 		}
 	}
 	if incomplete {
-		out.WriteString("\r\nЧасть процессов CEF недоступна.")
+		out.WriteString("\r\n" + windowsText("Часть процессов CEF недоступна.", "Some CEF processes are unavailable.", "Algunos procesos de CEF no están disponibles."))
 	}
 	return out.String()
 }
