@@ -85,6 +85,20 @@ func (v Verified) Select(current install.Record, latest Cursor, approval *Consen
 	return Selection{}, errors.New("нет установленной архитектуры")
 }
 
+// Начиная с dev.3 каждый выпуск с этой схемой обязан читать полный список
+// при любой допустимой ревизии. В dev.1 и dev.2 счётчик входил в лимит.
+func revisionRoom(version string) bool {
+	first, _ := productversion.ParseRelease("0.0.1-dev.3")
+	v, err := productversion.Parse(version)
+	return err == nil && productversion.Compare(v, first) >= 0
+}
+
+func (s Selection) reader() install.DataContract {
+	r := s.release
+	return install.DataContract{PreservesExtensions: r.PreservesExtensions, RevisionRoom: revisionRoom(r.Version),
+		DataSchema: r.DataSchema, CEF: r.CEF, InstallSchema: r.InstallSchema, Protocol: r.Protocol}
+}
+
 // CheckTransition требуется повторно перед применением. Хеш фактической
 // описи проверяется независимо от разрешения на выбор выпуска.
 func (s Selection) CheckTransition(from install.DataContract, actual [32]byte, profile install.ProfileState, tasks *notestore.Store) error {
@@ -95,8 +109,8 @@ func (s Selection) CheckTransition(from install.DataContract, actual [32]byte, p
 	if err != nil || len(digest) != 32 {
 		return errors.New("нет описи цели")
 	}
-	r := s.release
-	to := install.DataContract{PreservesExtensions: r.PreservesExtensions, PayloadHash: actual, DataSchema: r.DataSchema, CEF: r.CEF, InstallSchema: r.InstallSchema, Protocol: r.Protocol}
+	to := s.reader()
+	to.PayloadHash = actual
 	return install.CheckDataTransition(from, to, [32]byte(digest), profile, tasks)
 }
 

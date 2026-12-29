@@ -24,10 +24,15 @@ type cefEditorRequest struct {
 	result chan error
 }
 
+type editorExitRequest struct {
+	reply  chan bool
+	update bool
+}
+
 type cefEditor struct {
 	updating            atomic.Bool
 	requests            chan cefEditorRequest
-	exitRequests        chan chan bool
+	exitRequests        chan editorExitRequest
 	done                <-chan struct{}
 	window              atomic.Uintptr
 	dir, profile        string
@@ -40,6 +45,10 @@ type cefEditor struct {
 }
 
 func (editor *cefEditor) prepareExit(ctx context.Context) bool {
+	return editor.askExit(ctx, false)
+}
+
+func (editor *cefEditor) askExit(ctx context.Context, update bool) bool {
 	answer := make(chan bool, 1)
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
@@ -48,7 +57,7 @@ func (editor *cefEditor) prepareExit(ctx context.Context) bool {
 		return false
 	case <-editor.done:
 		return true
-	case editor.exitRequests <- answer:
+	case editor.exitRequests <- editorExitRequest{answer, update}:
 	case <-timer.C:
 		log.Print("Выход отменён: оконный поток Task Manager не ответил")
 		return false
@@ -64,6 +73,9 @@ func (editor *cefEditor) prepareExit(ctx context.Context) bool {
 }
 
 func (editor *cefEditor) open(ctx context.Context) error {
+	if editor.updating.Load() {
+		return errors.New("применяется обновление")
+	}
 	request := cefEditorRequest{result: make(chan error, 1)}
 	select {
 	case <-editor.done:
@@ -166,16 +178,34 @@ var cefEditorProc = syscall.NewCallback(func(hwnd, message, wParam, lParam uintp
 	return result
 })
 
+// Проверка перед обновлением обратима. Только выход через трей
+// переводит ещё не созданное окно в ожидание остановки приложения.
+func (editor *cefEditor) waitForOpen(ctx context.Context) (cefEditorRequest, bool) {
+	for {
+		select {
+		case <-ctx.Done():
+			return cefEditorRequest{}, false
+		case req := <-editor.exitRequests:
+			if req.update {
+				req.reply <- len(editor.requests) == 0
+				continue
+			}
+			req.reply <- true
+			<-ctx.Done()
+			return cefEditorRequest{}, false
+		case first := <-editor.requests:
+			if !editor.updating.Load() {
+				return first, true
+			}
+			first.result <- errors.New("применяется обновление")
+		}
+	}
+}
+
 func (editor *cefEditor) run(ctx context.Context) error {
-	var first cefEditorRequest
-	select {
-	case <-ctx.Done():
+	first, open := editor.waitForOpen(ctx)
+	if !open {
 		return nil
-	case answer := <-editor.exitRequests:
-		answer <- true
-		<-ctx.Done()
-		return nil
-	case first = <-editor.requests:
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -276,7 +306,7 @@ func (editor *cefEditorWindow) start() error {
 		fault = "editor-fixture"
 	}
 	editor.resize()
-	probe, err := startCEFProbe(context.Background(), editor.dir, editor.profile, fault, editor.slot, editor.generation, cefEditorRole, editor.bridge)
+	probe, err := editor.bridge.openWindow(editor.dir, editor.profile, fault, editor.slot, cefEditorRole, editor.generation)
 	editor.probe = probe
 	editor.starting = err == nil
 	return err
@@ -331,7 +361,7 @@ func (editor *cefEditorWindow) show() {
 	editor.resize()
 	editor.focus()
 	if opening {
-		sceneTrace{attempt: editor.generation}.mark("cef.editor.show", editor.appearance)
+		editor.probe.trace.mark("cef.editor.show", editor.appearance)
 	}
 }
 
@@ -375,9 +405,10 @@ func (editor *cefEditorWindow) finishExit(allowed bool) {
 	}
 }
 
-func (editor *cefEditorWindow) prepareWindowExit(reply chan bool) {
-	if editor.updating.Load() && (!editor.hidden || editor.closing || len(editor.request) > 0 || len(editor.requests) > 0) {
-		reply <- false
+func (editor *cefEditorWindow) prepareWindowExit(req editorExitRequest) {
+	reply := req.reply
+	if req.update {
+		reply <- editor.hidden && !editor.starting && !editor.closing && !editor.exitApproved && editor.exitReply == nil && len(editor.request) == 0 && len(editor.requests) == 0
 		return
 	}
 	editor.exitReply = reply
@@ -493,7 +524,7 @@ func (editor *cefEditorWindow) tick() {
 		editor.closing = false
 		editor.finishExit(false)
 	}
-	if editor.exitReply != nil || editor.exitApproved {
+	if editor.exitReply != nil || editor.exitApproved || editor.updating.Load() {
 		editor.answer(errors.New("выполняется выход из Day on Display"))
 		return
 	}
@@ -673,6 +704,15 @@ func (editor *cefEditorWindow) verify(ctx context.Context) error {
 		return err
 	}
 	editor.exitApproved = false
+	// После согласия на обновление пакет сменился. Окно должно открыться
+	// снова и принять следующую правку, как после обычного скрытия.
+	editor.updating.Store(true)
+	reply := make(chan bool, 1)
+	editor.prepareWindowExit(editorExitRequest{reply: reply, update: true})
+	editor.updating.Store(false)
+	if !<-reply || editor.exitApproved {
+		return errors.New("отмена обновления заблокировала редактор")
+	}
 	final, err := store.Read()
 	if err != nil || final.Revision != 7 || !strings.Contains(final.JSON, "latest text while awaiting ACK") {
 		return errors.New("закрытие редактора не сохранило последнюю правку после ACK")

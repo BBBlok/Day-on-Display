@@ -25,7 +25,7 @@ import { clamp, lerp, smooth } from '../core/math.js';
       hl: new Spring(0, 1, 0.4),
       oi: 0, op: 0, oc: 0, ol: 0, Hpx: 40,
       shown: false, hovered: false, announceUntil: 0, swapping: false,
-      sig: '', lastPct: -1, lastTimes: '', ringStart: 0,
+      sig: '', lastPct: -1, lastElapsed: -1, lastRemaining: -1, ringStart: 0,
       rendered: { title: null, artist: null, album: null, thumb: null },
     };
 
@@ -227,10 +227,7 @@ import { clamp, lerp, smooth } from '../core/math.js';
       isl.lastPct = -1;
     }
 
-    const fmtTime = (s) => {
-      s = Math.max(0, Math.floor(s));
-      return `${Math.floor(s / 60)}:${pad(s % 60)}`;
-    };
+    const fmtTime = seconds => `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`;
 
     function layoutIsland(dt) {
       const k = units.k;
@@ -326,11 +323,16 @@ import { clamp, lerp, smooth } from '../core/math.js';
           isl.fill.style.width = `${pct.toFixed(2)}%`;
           isl.lastPct = pct;
         }
-        const times = `${fmtTime(pos)}|${fmtTime(media.duration - pos)}`;
-        if (times !== isl.lastTimes) {
-          isl.elapsed.textContent = fmtTime(pos);
-          isl.remain.textContent = `-${fmtTime(media.duration - pos)}`;
-          isl.lastTimes = times;
+        // При дробной позиции подписи меняются в разные моменты.
+        const elapsed = Math.max(0, Math.floor(pos));
+        const remaining = Math.max(0, Math.floor(media.duration - pos));
+        if (elapsed !== isl.lastElapsed) {
+          isl.elapsed.textContent = fmtTime(elapsed);
+          isl.lastElapsed = elapsed;
+        }
+        if (remaining !== isl.lastRemaining) {
+          isl.remain.textContent = `-${fmtTime(remaining)}`;
+          isl.lastRemaining = remaining;
         }
       }
 

@@ -16,11 +16,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const cefNotesLimit = notestore.MaxBytes
+const cefNotesLimit = notestore.MaxWireBytes
 
 var cefOpenInShell = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW")
 
 type cefTasksBridge struct {
+	windows           cefWindowGroup
 	inflight          atomic.Int32
 	frozen            atomic.Bool
 	store             atomic.Pointer[notestore.Store]

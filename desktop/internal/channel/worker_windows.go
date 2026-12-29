@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"day-on-display/desktop/internal/install"
 	"day-on-display/desktop/internal/notestore"
 )
@@ -35,12 +37,18 @@ func (w *Worker) Preflight(ctx context.Context, id string, profile install.Profi
 	}
 	_, s, _, err := w.downloaded(ctx, st.Cursor)
 	if err != nil {
+		if ctx.Err() == nil && w.current.AutoCheck && !w.Status().Downloaded {
+			w.reschedule()
+		}
 		return err
 	}
 	if w.state.Stage == nil {
 		return errors.New("нет подготовленного выпуска")
 	}
 	if err = w.resume(ctx, s); err != nil {
+		if ctx.Err() == nil && w.current.AutoCheck {
+			w.reschedule()
+		}
 		return err
 	}
 	return s.compatible(w.current, false, store, profile)
@@ -105,6 +113,10 @@ func (v Verifier) open(ctx context.Context, root string, r install.Record) (*Wor
 	}
 	w := &Worker{source: v, current: r, cache: c, state: h, wake: make(chan struct{}, 1), now: time.Now}
 	w.publish(false)
+	if h.Stage == nil {
+		// Временная блокировка старых файлов не мешает открыть приложение.
+		_ = c.retryCleanup(r, v)
+	}
 	if len(h.Body) > 0 || len(h.Signature) > 0 || h.Pending != nil {
 		s, err := w.selection()
 		if err != nil {
@@ -182,15 +194,25 @@ func (w *Worker) commit(ctx context.Context, h history) error {
 	if p := h.Stage; p != nil && (len(h.Body) == 0 || p.Cursor != h.Cursors[ch] || p.SourceHash != w.current.PayloadHash) {
 		h.Stage = nil
 	}
+	discard := oldStage != nil && (h.Stage == nil || h.Stage.ID != oldStage.ID)
+	if discard {
+		if err := w.cache.queueCleanup(w.state.stageJournal(w.current)); err != nil {
+			return err
+		}
+	}
 	if err := w.cache.save(ctx, h); err != nil {
 		return err
 	}
 	changed := !maps.Equal(h.Cursors, w.state.Cursors)
 	old := w.Status()
 	w.state = h
+	if discard {
+		w.verifiedID = ""
+	}
 	w.publish(old.Downloaded && old.Cursor == h.Cursors[w.destination()])
-	if oldStage != nil && (h.Stage == nil || h.Stage.ID != oldStage.ID) {
-		w.discard(*oldStage)
+	if discard {
+		// Отмена уже сохранена. Повтору уборки не нужно согласие на установку.
+		_ = w.cache.retryCleanup(w.current, w.source)
 	}
 	if changed {
 		return w.cache.saveRevisions(ctx, h)
@@ -237,6 +259,9 @@ func (w *Worker) SetAutomatic(check, apply bool) {
 	defer w.op.Unlock()
 	changed := check != w.current.AutoCheck
 	w.current.AutoCheck, w.current.AutoInstall = check, apply
+	if !check {
+		w.checkFailed, w.checkError = false, nil
+	}
 	w.publish(w.Status().Downloaded)
 	if changed {
 		w.reschedule()
@@ -262,44 +287,55 @@ func (w *Worker) fetch(ctx context.Context, ch string, preview bool) (Verified, 
 		w.checkFailed = false
 		w.checkError = nil
 	}
-	h.Success = w.now().UTC()
-	h.Cursors = maps.Clone(h.Cursors)
-	h.Cursors[ch] = v.Cursor()
+	h, problem := w.nextHistory(h, ch, v, preview)
 	if !preview {
-		h.Body, h.Signature = nil, nil
-		// Предпочтение переживает пустой канал и замену выпуска. Старое
-		// разрешение на конкретный пакет нельзя перенести на новые байты.
-		if h.Pending != nil && h.Pending.Destination != v.Cursor() && w.guard != nil {
-			h.Pending = nil
-			h.Waiting = ch
-		}
-		if h.Waiting != "" {
-			if _, ok := v.Release(); !ok {
-				w.checkError = ErrEmpty
-			} else if w.guard == nil {
-				w.checkError = ErrIncompatible
-			} else if w.checkError = w.guard(v); w.checkError == nil {
-				a := w.current
-				h.Pending = &Consent{a.ID, a.Architecture, a.Version, a.Channel, a.PayloadHash, v.Cursor()}
-			}
-		}
-		if w.checkError == nil {
-			target, e := v.Select(w.current, v.Cursor(), h.Pending)
-			if e == nil && h.Rejected[ch] != target.target.PayloadSHA256 {
-				h.Waiting = ""
-				h.Body, h.Signature = v.SignedPair()
-			} else {
-				if h.Waiting != "" {
-					w.checkError = ErrRejected
-				}
-				h.Pending = nil
-			}
-		}
+		w.checkError = problem
 	}
 	if err = w.commit(ctx, h); err != nil {
 		return Verified{}, err
 	}
 	return v, nil
+}
+
+// Ошибка выбора относится к статусу канала. Проверенную ревизию сохраняем и при отказе.
+func (w *Worker) nextHistory(h history, ch string, v Verified, preview bool) (history, error) {
+	h.Success = w.now().UTC()
+	h.Cursors = maps.Clone(h.Cursors)
+	cursor := v.Cursor()
+	h.Cursors[ch] = cursor
+	if preview {
+		return h, nil
+	}
+	h.Body, h.Signature = nil, nil
+	// Предпочтение переживает пустой канал, разрешение привязано к конкретным байтам.
+	if h.Pending != nil && h.Pending.Destination != cursor && w.guard != nil {
+		h.Pending = nil
+		h.Waiting = ch
+	}
+	if h.Waiting != "" {
+		if _, ok := v.Release(); !ok {
+			return h, ErrEmpty
+		}
+		if w.guard == nil {
+			return h, ErrIncompatible
+		}
+		if err := w.guard(v); err != nil {
+			return h, err
+		}
+		a := w.current
+		h.Pending = &Consent{a.ID, a.Architecture, a.Version, a.Channel, a.PayloadHash, cursor}
+	}
+	target, err := v.Select(w.current, cursor, h.Pending)
+	if err != nil || h.Rejected[ch] == target.target.PayloadSHA256 {
+		h.Pending = nil
+		if h.Waiting != "" {
+			return h, ErrRejected
+		}
+		return h, nil
+	}
+	h.Waiting = ""
+	h.Body, h.Signature = v.SignedPair()
+	return h, nil
 }
 
 var ErrEmpty = errors.New("канал пока пуст")
@@ -407,6 +443,7 @@ func (w *Worker) Choose(ctx context.Context, cur Cursor) error {
 		h.Pending = p
 		h.Waiting = ""
 		h.Body, h.Signature = w.preview.SignedPair()
+		w.checkFailed, w.checkError = false, nil
 	}
 	if err := w.commit(ctx, h); err != nil {
 		return err
@@ -422,13 +459,36 @@ func (w *Worker) check(ctx context.Context) error {
 	if !w.current.AutoCheck {
 		return nil
 	}
+	if w.state.Stage == nil {
+		_ = w.cache.retryCleanup(w.current, w.source)
+	}
 	if _, err := w.fetch(ctx, w.destination(), false); err != nil {
 		return err
 	}
 	if len(w.state.Body) == 0 {
 		return nil
 	}
-	return w.downloadSelection(ctx)
+	return w.packageResult(ctx, w.downloadSelection(ctx), ErrDownload)
+}
+
+var (
+	ErrDownload = errors.New("не удалось загрузить или проверить установщик")
+	ErrNoSpace  = errors.New("недостаточно места для обновления")
+)
+
+// Панель получает только категорию сбоя. Исходная ошибка может содержать путь или URL.
+func (w *Worker) packageResult(ctx context.Context, err, phase error) error {
+	if ctx.Err() == nil && (err != nil || w.checkError != nil) {
+		w.checkError = nil
+		if err != nil {
+			w.checkError = phase
+			if errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL) {
+				w.checkError = ErrNoSpace
+			}
+		}
+		w.publish(w.Status().Downloaded)
+	}
+	return err
 }
 
 func (w *Worker) downloadSelection(ctx context.Context) error {
@@ -437,16 +497,22 @@ func (w *Worker) downloadSelection(ctx context.Context) error {
 		return err
 	}
 	if !w.cache.verified(ctx, s) {
-		w.publish(false)
 		if err = ctx.Err(); err != nil {
 			return err
 		}
+		w.verifiedID = ""
+		w.publish(false)
 		if err = w.cache.download(ctx, s); err != nil {
 			return err
 		}
 	}
 	w.publish(true)
-	return nil
+	if w.Status().Ready.ID != "" {
+		// Даже прежний индекс не гарантирует сохранность файлов. При отказе
+		// resume снимает Ready, и фоновый цикл сам переходит к Prepare.
+		_ = w.resume(ctx, s)
+	}
+	return ctx.Err()
 }
 
 // Downloaded повторно проверяет текущую цель и файл под блокировкой.
@@ -474,6 +540,7 @@ func (w *Worker) downloaded(ctx context.Context, expected Cursor) (Verified, Sel
 		if ctx.Err() != nil {
 			return Verified{}, Selection{}, "", ctx.Err()
 		}
+		w.verifiedID = ""
 		w.publish(false)
 		return Verified{}, Selection{}, "", errors.New("скачанный установщик не прошёл проверку")
 	}

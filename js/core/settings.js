@@ -5,7 +5,7 @@ import { FONTS } from '../appearance/typography.js';
 import { METHODS } from '../services/praytimes.js';
 import { FILM_PRESETS, MESH_PRESETS } from '../appearance/background.js';
 const DEFAULTS = Object.freeze({
-  theme: 'ink', followAlbum: true, tintStrength: 0.8, grain: 0.15, motion: 4, audioGlow: 0.75, parallax: false, quality: 'high',
+  theme: 'ink', followAlbum: true, tintStrength: 0.8, grain: 0.15, motion: 4, audioGlow: 0.75, parallax: false,
   font: 'manrope', clockScale: 0.85, uiScale: 1, clockWeight: 'regular', clockBlend: 0.59, clockX: 0, clockY: -0.12,
   settingsCorner: 'top-right',
   showClock: true, clock24: false, seconds: 'off', showDate: true, showFocus: true, celebrate: true, taskSound: true,
@@ -131,7 +131,7 @@ export function undoSettingsRecovery(storage) {
 
     const CHOICES = {
       settingsCorner: ['top-left', 'top-right', 'bottom-left', 'bottom-right'],
-      theme: Object.keys(THEMES), font: Object.keys(FONTS), quality: ['low', 'balanced', 'high'],
+      theme: Object.keys(THEMES), font: Object.keys(FONTS),
       seconds: ['off', 'small', 'full'], pillStyle: ['compact', 'expanded'], pillPos: ['bottom', 'top'],
       lyrics: ['stage', 'card', 'off'], waterUnit: ['ml', 'oz'], lyricsWeight: ['light', 'regular', 'medium', 'bold'],
       clockWeight: ['thin', 'light', 'regular', 'medium', 'bold'], lyricsTiming: ['hover', 'settings'],

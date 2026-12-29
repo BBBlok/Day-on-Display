@@ -195,7 +195,10 @@ func readFile(path string) ([]byte, time.Time, error) {
 	if len(data) > MaxBytes {
 		var compact bytes.Buffer
 		if err := json.Compact(&compact, data); err == nil && compact.Len() > MaxBytes {
-			return nil, time.Time{}, ErrTooLarge
+			var header struct{ Revision int64 }
+			if compact.Len() > MaxWireBytes || json.Unmarshal(data, &header) != nil || header.Revision < 0 || header.Revision > maxRevision || compact.Len() > documentLimit(header.Revision) {
+				return nil, time.Time{}, ErrTooLarge
+			}
 		}
 	}
 	return data, info.ModTime(), nil

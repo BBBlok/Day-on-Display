@@ -256,7 +256,8 @@ export function startApp(I, restoreStatus = '') {
 
   function applySettings(key) {
     const all = key == null;
-    body.classList.toggle('light', palette.isLight());
+    const light = palette.isLight();
+    body.classList.toggle('light', light);
     reportEditorAppearance();
     body.classList.toggle('mono-cards', !settings.cardColors);
     root.style.setProperty('--ui', settings.uiScale);
@@ -270,7 +271,7 @@ export function startApp(I, restoreStatus = '') {
     lyrics.applySettings(key);
     if (settings.grain > 0 && !grainGenerated && !grainUnavailable) makeGrain();
     if (all) startup?.measure?.('grain.ready', grainGenerated ? 'generated' : grainUnavailable ? 'unavailable' : 'off');
-    root.style.setProperty('--grain-opacity', (settings.grain * (palette.isLight() ? 0.75 : 0.5)).toFixed(3));
+    root.style.setProperty('--grain-opacity', (settings.grain * (light ? 0.75 : 0.5)).toFixed(3));
     clock.applySettings();
     focus.apply();
     background.apply();

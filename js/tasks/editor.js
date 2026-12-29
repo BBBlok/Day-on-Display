@@ -1,3 +1,4 @@
+import { fitsNoteLimit, maxNotes, storedNotesLimit } from './client.js';
 import { mergeNotes, sameNotes } from './merge.js';
 import { applySaveReceipt, pendingNotes } from './autosave.js';
 
@@ -22,7 +23,41 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
   const firstVisible = () => draft.find(note => !note.trashed)?.id ?? null;
   const unnamedNew = note => note && note.id === newId && !note.title.trim();
   const candidate = () => pendingNotes(draft, newId, baseNotes || []);
+  const canReturnToNew = () => newId && draft.some(note => note.id === newId);
   const pristineNew = () => draft.find(note => note.id === newId && !note.title.trim() && !note.body && !note.planned && !note.deadline && !note.done);
+  // Считаем компактный документ с одной цифрой ревизии. Не собираем второй
+  // JSON всего списка при каждом вводе и не включаем безымянный черновик.
+  const encoder = new TextEncoder();
+  const noteSizes = new WeakMap();
+  const emptySize = encoder.encode(JSON.stringify({ version: 1, revision: 0, notes: [] })).length;
+  let usageTimer;
+  function renderUsage() {
+    if (baseRevision === null) return;
+    const bar = $('neUsageBar');
+    let bytes = emptySize;
+    for (const note of draft) {
+      if (unnamedNew(note)) continue;
+      if (!noteSizes.has(note)) noteSizes.set(note, encoder.encode(JSON.stringify(note)).length);
+      if (bytes > emptySize) bytes++; // Запятая между соседними записями.
+      bytes += noteSizes.get(note);
+    }
+    const used = bytes / bar.max;
+    const format = value => I.number(value, { style: 'percent', maximumFractionDigits: 1 });
+    // При округлении оставшийся байт и лишний байт не должны выглядеть как ровно 100 %.
+    const percent = used < .001 ? '<' + format(.001)
+      : used > .999 && used < 1 ? '>' + format(.999)
+      : used > 1 && used < 1.001 ? '>' + format(1)
+      : format(used);
+    const size = I.number(bytes / 1024, { maximumFractionDigits: 2 });
+    $('neUsageSize').textContent = I.t('tasks.usageSize', { size });
+    $('neUsagePercent').textContent = percent;
+    const excess = bytes > bar.max ? I.t('tasks.usageOver', { bytes: I.number(bytes - bar.max) }) : '';
+    $('neUsage').title = excess;
+    bar.value = Math.min(bytes, bar.max);
+    bar.setAttribute('aria-valuetext', excess ? percent + ', ' + excess : percent);
+    $('neUsage').classList.toggle('is-full', bytes >= bar.max * .9);
+    $('neUsage').hidden = false;
+  }
   function hasLocalWork(document) {
     const empty = autoSave ? pristineNew() : null;
     return !sameNotes(empty ? draft.filter(note => note !== empty) : draft, document.notes);
@@ -64,7 +99,7 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
     draftPending = (async () => {
       while (draftChanged) {
         draftChanged = false;
-        const snapshot = dirty ? { version: 1, baseRevision, baseNotes: baseNotes && clone(baseNotes), notes: clone(draft), selected, newId } : null;
+        const snapshot = dirty ? { version: 1, baseRevision, baseNotes, notes: draft, selected, newId } : null;
         try { await draftStore.write(snapshot); draftWriteFailed = false; } catch (_) { draftWriteFailed = true; }
         draftError = draftWriteFailed;
       }
@@ -80,8 +115,12 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   };
   const isoTime = value => value && Number.isFinite(new Date(value).getTime()) ? new Date(value).toISOString() : '';
-  // Собирает разделы из локального черновика; несохранённая новая задача остаётся выбранной, но не считается записью списка.
+  const titleText = note => note.title || t('untitled');
+  const selectedRow = () => document.querySelector('.ne-note[aria-current="true"]');
+  // Новая задача появится в списке только после записи.
   function renderList() {
+    clearTimeout(usageTimer);
+    renderUsage();
     const focusedTask = document.activeElement?.dataset.taskId;
     const sidebar = document.querySelector('.ne-sidebar'), scrollTop = sidebar.scrollTop;
     for (const [id, label, emptyKey, includes] of [
@@ -102,7 +141,7 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
       }
       for (const note of notes) {
         const button = document.createElement('button'); button.type = 'button'; button.className = 'ne-note';
-        button.textContent = note.title || t('untitled'); button.classList.toggle('is-selected', note.id === selected);
+        button.textContent = titleText(note); button.classList.toggle('is-selected', note.id === selected);
         button.dataset.taskId = note.id;
         button.setAttribute('aria-current', note.id === selected ? 'true' : 'false');
         button.addEventListener('click', () => { selected = note.id; removed = false; renderForm(); renderList(); if (dirty) persist(); }); list.append(button);
@@ -114,25 +153,32 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
   }
   function renderStatus() {
     const status = conflict ? 'conflict' : state.status;
-    let message = status === 'ready' && dirty ? t('unsaved') : t('status.' + status) + (dirty && ['offline', 'loading'].includes(status) ? ' · ' + t('unsaved') : '');
+    let message = status === 'ready' ? (dirty ? t('unsaved') : '') : t('status.' + status);
     if (state.error === 'body_too_large' || state.writeError === 'body_too_large') message = t('tooLarge');
-    else if (state.writeError && state.status === 'ready') message += ' · ' + t('status.error');
+    else if (state.writeError && status === 'ready') message = t('status.error');
+    else if (dirty && ['offline', 'loading'].includes(status)) message += '\n' + t('unsaved');
     if (autoSave && !conflict && !saveBlocked) {
-      const { unnamed, invalid, changed } = candidate();
       if (saving) message = t('status.saving');
-      else if (status === 'ready' && invalid) message = t('invalid');
-      else if (status === 'ready' && unnamed && !changed) message = t('autoTitle');
-      else if (status === 'ready' && !dirty) message = t('autoSaved');
+      else if (status === 'ready') {
+        const { unnamed, invalid, changed } = candidate();
+        if (invalid) message = t('invalid');
+        else if (unnamed && !changed) message = t('autoTitle');
+      }
     }
-    if (removed) message = t('removed') + ' ' + message;
+    const messages = [];
+    if (removed) messages.push(t('removed'));
+    if (message) messages.push(message);
     if (draftStore) {
       $('neStatus').dataset.draft = draftError ? 'error' : draftPending ? 'pending' : dirty ? 'saved' : 'clean';
       const detail = draftError ? 'draftError' : autoSave
         ? dirty && !draftPending && (saveBlocked || conflict || status === 'offline' || status === 'error') ? 'draftSaved' : null
         : draftPending ? 'draftWriting' : dirty ? 'draftSaved' : null;
-      if (detail) message += ' · ' + t(detail);
+      if (detail) messages.push(t(detail));
     }
-    if ($('neStatus').textContent !== message) $('neStatus').textContent = message;
+    const full = draft.length >= maxNotes && !canReturnToNew();
+    if (full || draft.length > maxNotes) messages.push(t('listFull'));
+    const text = messages.join('\n');
+    if ($('neStatus').textContent !== text) $('neStatus').textContent = text;
     const locked = busy || closing;
     $('neStatus').classList.toggle('ne-warning', draftError || conflict || saveBlocked || ['error', 'offline'].includes(status));
     $('neSave').disabled = !dirty || locked || conflict || state.status !== 'ready';
@@ -141,7 +187,10 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
     $('neRetrySave').hidden = !autoSave || !(draftWriteFailed ||
       !conflict && (saveBlocked || ['error','offline'].includes(state.status)));
     $('neRetrySave').disabled = locked || !!saving;
-    $('neAdd').disabled = locked || baseRevision === null;
+    if (full && !locked && document.activeElement === $('neAdd')) {
+      (selectedRow() || (current() ? $('neTitle') : document.querySelector('.ne-note')))?.focus();
+    }
+    $('neAdd').disabled = locked || baseRevision === null || full;
     const note = current();
     const deleteLabel = t(unnamedNew(note) ? 'discardNew' : 'moveToTrash');
     if ($('neDelete').textContent !== deleteLabel) $('neDelete').textContent = deleteLabel;
@@ -186,6 +235,9 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
     note[key] = isoTime(value); changed(0);
   }
   function changed(delay) {
+    noteSizes.delete(current());
+    clearTimeout(usageTimer);
+    usageTimer = setTimeout(renderUsage, 180);
     // Пока запись в пути, прежний текст тоже может стать новой правкой после подтверждения.
     dirty = !autoSave || !!saving || conflict || !state.hasSnapshot || hasLocalWork(state.document);
     if (autoSave) {
@@ -232,15 +284,23 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
   document.addEventListener('pointerdown', event => { if (!event.target.closest('.ne-language')) closeLanguage(); });
   document.addEventListener('focusin', event => { if (!event.target.closest('.ne-language')) closeLanguage(); });
   I.subscribe(translate);
+  function editText(note, field) {
+    if (field === $('neTitle')) {
+      note.title = field.value;
+      const row = selectedRow();
+      if (row) row.textContent = titleText(note);
+    } else {
+      note.body = field.value;
+    }
+    changed(typingPause);
+  }
   $('neForm').addEventListener('input', event => {
     const note = current(); if (!note || note.trashed) return;
-    if (event.target === $('neTitle')) note.title = $('neTitle').value;
-    if (event.target === $('neBody')) note.body = $('neBody').value;
-    if (event.target === $('neDone')) note.done = $('neDone').checked;
     if (event.target === $('neDone')) {
+      note.done = event.target.checked;
       changed(0); renderList(); renderForm(); focusSelected();
-    } else {
-      changed(typingPause); renderList();
+    } else if (event.target === $('neTitle') || event.target === $('neBody')) {
+      editText(note, event.target);
     }
   });
   if (autoSave) {
@@ -250,8 +310,7 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
       const note = current();
       const key = event.target.id === 'neTitle' ? 'title' : 'body';
       if (note && !note.trashed && note[key] !== event.target.value) {
-        note[key] = event.target.value;
-        changed(typingPause);
+        editText(note, event.target);
       }
       queueMicrotask(() => {
         if (!busy && !saving && state.hasSnapshot) {
@@ -267,16 +326,17 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
   });
   $('neAdd').addEventListener('click', () => {
     removed = false;
-    if (newId && draft.some(note => note.id === newId)) {
+    if (canReturnToNew()) {
       selected = newId; persist(); renderForm(); renderList(); $('neTitle').focus(); return;
     }
+    if (draft.length >= maxNotes) return;
     const note = { id: crypto.randomUUID(), title: '', body: '', done: false, planned: '', deadline: '' };
     draft.unshift(note); selected = newId = note.id;
     if (!autoSave || dirty) { dirty = true; persist(); }
     renderList(); renderForm(); $('neTitle').focus();
   });
   function focusSelected() {
-    (document.querySelector('.ne-note[aria-current="true"]') || $('neAdd')).focus();
+    (selectedRow() || $('neAdd')).focus();
   }
   function updateTaskLocation() {
     changed(0); renderList(); renderForm(); focusSelected();
@@ -347,6 +407,13 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
       else conflict = true;
     } else {
       const merged = mergeNotes(baseNotes, draft, document.notes);
+      // В старом черновике v1 есть место для одной дополнительной строки.
+      // При большем расхождении не заменяем читаемый локальный снимок.
+      if (merged.notes.length > storedNotesLimit + 1 || merged.base.length > storedNotesLimit + 1) {
+        conflict = true;
+        renderStatus();
+        return;
+      }
       draft = merged.notes;
       baseNotes = merged.base;
       baseRevision = document.revision;
@@ -383,12 +450,12 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
     if (saving) return saving;
     if (!dirty || conflict || composing || baseRevision === null || state.status !== 'ready') return;
     const first = candidate();
-    if (!first.changed || first.invalid) return;
+    if (!first.changed || first.invalid || !fitsNoteLimit(first.ready, state.document.notes)) return;
     const save = async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (!dirty || conflict || composing) break;
         const next = candidate();
-        if (!next.changed || next.invalid) break;
+        if (!next.changed || next.invalid || !fitsNoteLimit(next.ready, state.document.notes)) break;
         const notes = clone(next.ready);
         try {
           const recorded = await client.save(notes, baseRevision);
@@ -448,6 +515,7 @@ export function initTaskEditor({ I, client, calendar, draftStore, recovered, dra
       draft = draft.filter(note => note !== blankNew); newId = null;
       if (selected === blankNew.id) selected = firstVisible();
     }
+    if (!fitsNoteLimit(draft, state.document.notes)) { renderStatus(); return; }
     if (draft.some(note => !note.title.trim() || (note.planned && note.deadline && new Date(note.deadline) < new Date(note.planned)))) {
       $('neStatus').textContent = t('invalid'); return;
     }

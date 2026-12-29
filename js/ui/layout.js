@@ -363,7 +363,7 @@ export function initLayout({ I, settings: settingsState, pill: toolkit, widgets,
     );
   }
 
-  I.subscribe(renderSheet);
+  I.subscribe(() => { if (sheetOpen) renderSheet(); });
   add.addEventListener('click', (e) => { e.stopPropagation(); openSheet(!sheetOpen); });
   done.addEventListener('click', (e) => { e.stopPropagation(); setEditing(false); });
 

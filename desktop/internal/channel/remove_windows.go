@@ -170,6 +170,231 @@ type removal struct {
 	FilesDone bool
 }
 
+// Удаление выполняется под install.lock до очистки данных и регистрации.
+// Имя каталога само по себе не доказывает принадлежность распаковки.
+func (u updater) removeStaging(r install.Record) error {
+	if _, err := os.Lstat(filepath.Join(r.Root, switchFile)); !os.IsNotExist(err) {
+		return errors.New("не завершено переключение версии")
+	}
+	base := filepath.Join(r.Root, "staging")
+	var held pins
+	defer held.close()
+	if err := held.directory(base); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	list, err := os.ReadDir(base)
+	if err != nil {
+		return err
+	}
+	if len(list) > 0 {
+		c := cache{dir: cacheDirectory(u.data, r.ID)}
+		h, err := c.load(r.ID)
+		if err != nil {
+			return err
+		}
+		if len(list) != 1 {
+			return errors.New("не подтверждена принадлежность staging")
+		}
+		if h.Stage == nil {
+			held.close()
+			if err = c.retryCleanup(r, u.source); err != nil {
+				return err
+			}
+			if _, err = os.Lstat(base); !os.IsNotExist(err) {
+				return errors.New("не подтверждена принадлежность staging")
+			}
+			return nil
+		}
+		if list[0].Name() != h.Stage.ID {
+			return errors.New("не подтверждена принадлежность staging")
+		}
+		if err = h.stageJournal(r).cleanup(r, u.source); err != nil {
+			return err
+		}
+	}
+	held.close()
+	return os.Remove(base)
+}
+
+// Для удаления копии нужен тот же подписанный хеш описи, что и для запуска.
+// Разрешаем только перечисленные пути и их родительские каталоги.
+type stageInventory struct {
+	CEF   string
+	Files []struct{ Path string }
+}
+
+func (m stageInventory) allowDirs(allowed map[string]bool, app string) error {
+	allowed[app] = true
+	for _, f := range m.Files {
+		if !filepath.IsLocal(f.Path) || filepath.Clean(f.Path) == "." {
+			return errors.New("чужой путь подготовки")
+		}
+		for parent := filepath.Dir(filepath.Join(app, f.Path)); parent != app; parent = filepath.Dir(parent) {
+			allowed[parent] = true
+		}
+	}
+	return nil
+}
+
+// Сначала проверяем всё дерево. После прерывания опись позволяет проверить
+// оставшиеся файлы, поэтому сама опись и маркеры уходят последними.
+func removePrepared(dir string, p Preparation, b install.Record, switched *journal) error {
+	var held pins
+	defer held.close()
+	if err := held.directory(dir); err != nil {
+		return err
+	}
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		held.close()
+		return os.Remove(dir)
+	}
+	if !p.matches(dir, "request") {
+		return errors.New("чужая операция подготовки")
+	}
+	files := filepath.Join(dir, "files")
+	manifest := filepath.Join(files, "payload.json")
+	allowed := map[string]bool{dir: true, files: true, filepath.Join(dir, "request"): false, filepath.Join(dir, "setup.log"): false}
+	complete := filepath.Join(dir, "complete")
+	saved := filepath.Join(dir, "previous-payload.json")
+	if p.matches(dir, "complete") {
+		allowed[complete] = false
+	}
+	if found, err := existsDir(files); err != nil {
+		return err
+	} else if found {
+		if err = held.directory(files); err != nil {
+			return err
+		}
+		var m stageInventory
+		if err = readVerifiedState(manifest, &m, p.PayloadHash); err == nil {
+			if p.ReadyAt > 0 && !p.matches(dir, "complete") {
+				return errors.New("утрачено подтверждение подготовки")
+			}
+			allowed[manifest] = false
+			b.Root = files
+			owned, err := b.OwnedFiles(true)
+			if err != nil {
+				return err
+			}
+			for _, path := range owned {
+				allowed[path] = false
+			}
+			if err = m.allowDirs(allowed, filepath.Join(files, "app")); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		for _, name := range entries {
+			path := filepath.Join(files, name)
+			if err = b.CheckEntry(path); err == nil {
+				allowed[path] = false
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	if switched != nil {
+		old := switched.Old
+		for _, name := range entries {
+			path := filepath.Join(dir, "previous-"+name)
+			if err = old.CheckEntry(path); err == nil {
+				allowed[path] = false
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+		// Новый хост сохраняет опись ещё до готовности. При откате
+		// удаляем только подтверждённую копию от этой же установки.
+		var m stageInventory
+		if err = readVerifiedState(saved, &m, old.PayloadHash); err == nil {
+			allowed[saved] = false
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		// Только завершённая замена оставляет резерв A. При отмене и
+		// удалении он не входит в разрешённое множество.
+		if switched.Phase == "confirmed" {
+			backup := filepath.Join(dir, "backup")
+			found, err := existsDir(backup)
+			if err != nil {
+				return err
+			}
+			if found {
+				if _, ok := allowed[saved]; !ok {
+					return errors.New("нет проверенной описи резервной версии")
+				}
+				if err = old.VerifyRemainingPayload(saved, backup, m.CEF); err != nil {
+					return err
+				}
+				if err = m.allowDirs(allowed, backup); err != nil {
+					return err
+				}
+				for _, f := range m.Files {
+					allowed[filepath.Join(backup, f.Path)] = false
+				}
+			}
+		}
+	}
+	if err = vacant(dir); err != nil {
+		return err
+	}
+	var paths []string
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if isDir, ok := allowed[path]; !ok || isDir != d.IsDir() {
+			return errors.New("посторонние данные в подготовке")
+		}
+		if !d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().Perm()&0200 == 0 {
+				return os.ErrPermission
+			}
+			f, err := pinnedFile(path)
+			if err != nil {
+				return err
+			}
+			f.Close()
+		}
+		if path != saved && path != manifest && path != files && path != dir && path != complete && path != filepath.Join(dir, "request") {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	held.close()
+	for i := len(paths) - 1; i >= 0; i-- {
+		if err = os.Remove(paths[i]); err != nil {
+			return err
+		}
+	}
+	if _, ok := allowed[saved]; ok {
+		if err = os.Remove(saved); err != nil {
+			return err
+		}
+	}
+	for _, path := range []string{manifest, files, complete, filepath.Join(dir, "request"), dir} {
+		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (u updater) remove(root string, h *windows.Handle, purge bool) error {
 	r, e := install.ReadRecord(root)
 	if e != nil {
@@ -194,6 +419,11 @@ func (u updater) remove(root string, h *windows.Handle, purge bool) error {
 		if e = u.Removal(r); e != nil {
 			return e
 		}
+	}
+	if e = u.removeStaging(r); e != nil {
+		return e
+	}
+	if !m.FilesDone {
 		files, e := r.OwnedFiles(resume)
 		if e != nil {
 			return e

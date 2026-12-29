@@ -130,14 +130,17 @@ export function initTasksWidget({ C, I, pill: toolkit, units: scaleUnits, onFram
   w.card.addEventListener('pointerdown',event=>{if(armedId&&event.target!==rows.get(armedId)?.circle)disarm();});
   edit.addEventListener('click',()=>{cancelScroll();disarm();C.launchEditor().catch(()=>{});}); retry.addEventListener('click',()=>{cancelScroll();disarm();C.refresh();});
   C.subscribe(render);I.subscribe(render);
+  w.show(settingsState.notes);
+  subscribeSettings(key => {
+    if (key === 'notes' || key === null) w.show(settingsState.notes);
+  });
   onFrame(dt=>{
-    w.show(settingsState.notes);
     // Сокращается только прокручиваемый список: 88 единиц снизу и 32 сверху остаются свободны.
     const wasReady = cardReady();
     w.layout(dt, Math.max(300, window.innerHeight / scaleUnits.k - 120));
     if (wasReady !== cardReady()) scrollButtons();
     if(armedId&&(!w.shown||runtimeState.editing||(!w.hovered&&performance.now()>=w.until)))disarm();
   });
-  subscribeSettings(()=>w.show(settingsState.notes)); if(new URLSearchParams(location.search).get('open')==='notes')w.hovered=true;
+  if(new URLSearchParams(location.search).get('open')==='notes')w.hovered=true;
   return { widget: w };
 }

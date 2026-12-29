@@ -126,30 +126,24 @@ void main() {
       0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
   }
 
-  const QUALITY = { low: 560, balanced: 900, high: 1400 };
   const UNIFORMS = ['u_res', 'u_time', 'u_energy', 'u_light', 'u_shift', 'u_base', 'u_c0', 'u_c1', 'u_c2', 'u_c3',
     'u_flow', 'u_fOn', 'u_fGlow'];
 
   let gl = null;
   let ctx2d = null;
   const loc = {};
-  let maxWidth = QUALITY.balanced;
+  const lightWidth = 560;
+  let maxWidth = lightWidth;
   let prog = null, tri = null, aPos = 0;
 
-  // Ширина текстуры сетки зависит от качества и запаса за краями экрана.
-  const MESH_TEX = { low: 384, balanced: 512, high: 640 };
   const meshTex = { tex: null, fb: null, w: 0, h: 0 };
   const meshCols = new Float32Array(15), meshPts = new Float32Array(20), filmCols = new Float32Array(9);
-  // Для тонких линий стекла нужно более высокое разрешение.
-  const SHARP = { low: 1100, balanced: 1500, high: 1920 };
-  let quality = 'balanced', sharp = false;
 
   // Дополнительный проход и промежуточная текстура фонового света.
   let post = null;
   const scene = { tex: null, fb: null, w: 0, h: 0, ready: false };
 
-  // Резервируем размер итогового холста заранее: подключение и снятие стекла не меняют его геометрию и не очищают кадр изменением размера.
-  let reserve = null, copy = false, copyProg = null, copyPos = 0;
+  let copy = false, copyProg = null, copyPos = 0;
   const COPY_VERT = `attribute vec2 a_pos;
 varying vec2 v_uv;
 void main() { v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }`;
@@ -324,16 +318,12 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }`;
     const fullH = window.innerHeight * dpr;
     const s = Math.min(1, maxWidth / fullW);
     const w = Math.max(2, Math.round(fullW * s)), h = Math.max(2, Math.round(fullH * s));
-    let cw = w, ch = h;
-    const pw = gl ? (post ? post.maxWidth() : reserve ? reserve() : 0) : 0;
-    if (pw) {
-      // Свет рассчитывается в малой текстуре, дополнительный проход формирует итоговый размер.
-      const g = Math.min(1, pw / fullW);
-      cw = Math.max(w, Math.round(fullW * g));
-      ch = Math.max(h, Math.round(fullH * g));
-    }
+    // Резерв под дождь не даёт холсту очиститься при включении и снятии стекла.
+    const scale = gl ? Math.min(1, 1280 / fullW) : s;
+    const cw = Math.max(2, Math.round(fullW * scale)), ch = Math.max(2, Math.round(fullH * scale));
     copy = !post && !!gl && (cw !== w || ch !== h);
     if (gl && (post || copy)) sizeScene(w, h);
+    else if (scene.tex) dropScene();
     if (canvas.width !== cw) canvas.width = cw;
     if (canvas.height !== ch) canvas.height = ch;
     if (gl) gl.viewport(0, 0, cw, ch);
@@ -371,22 +361,15 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }`;
     scene.ready = false;
   }
 
-  // Устанавливает дополнительный проход либо снимает его. Контракт: setup, resize, maxWidth, compose, busy и release; прежние ресурсы освобождаются перед заменой.
+  // Перед заменой дополнительного прохода освобождаем его ресурсы.
   function setPost(p) {
     if (p && !gl) return false;
     if (p === post) return true;
     if (post && gl) post.release(gl);
     post = p;
     if (post && post.setup(gl) === false) post = null;
-    if (!post && !reserve) dropScene();
     resize();
     return !!post;
-  }
-
-  // Резервирует размер холста под будущий эффект, чтобы подключение не меняло его размер.
-  function reserveFor(fn) {
-    reserve = fn;
-    resize();
   }
 
   function blit() {
@@ -412,10 +395,9 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }`;
     post.compose(scene.tex);
   }
 
-  function setQuality(q, isSharp) {
-    if (q) quality = q;
-    if (isSharp !== undefined) sharp = !!isSharp;
-    const w = (sharp ? SHARP : QUALITY)[quality] || QUALITY.balanced;
+  function setBackdrop(kind) {
+    // Рёбра стекла и тонкие линии плёнки требуют более плотной сетки.
+    const w = kind === 'fluted' || kind === 'iridescent' ? 1100 : lightWidth;
     if (w === maxWidth) return;
     maxWidth = w;
     resize();
@@ -554,7 +536,7 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }`;
     const L = LOOKS.meshPass, U = L.loc;
     const sw = post || copy ? scene.w : canvas.width, sh = post || copy ? scene.h : canvas.height;
     const asp = sw / sh, dom = meshDom(asp);
-    const w = MESH_TEX[quality] || MESH_TEX.balanced;
+    const w = 384;
     sizeMeshTex(w, Math.max(2, Math.round(w * dom[3] / dom[2])));
     gl.bindFramebuffer(gl.FRAMEBUFFER, meshTex.fb);
     gl.viewport(0, 0, meshTex.w, meshTex.h);
@@ -687,6 +669,6 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }`;
     }
   }
 
-  const Field = { init, finishStartup, render, compose, resize, setQuality, lookReady, setFlowSize, uploadFlow, setPost, reserveFor, status, onEvent: null, flowSupported: false };
+  const Field = { init, finishStartup, render, compose, resize, setBackdrop, lookReady, setFlowSize, uploadFlow, setPost, status, onEvent: null, flowSupported: false };
   return Field;
 }

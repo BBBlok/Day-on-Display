@@ -13,10 +13,11 @@ import (
 	"day-on-display/desktop/internal/notestore"
 )
 
-// DataContract описывает возможности сборки, независимо от номера выпуска.
+// DataContract описывает возможности сборки.
 // Версия 1 означает чтение И запись всего базового набора без миграций.
 type DataContract struct {
 	PreservesExtensions bool // Подтверждено для конкретной сборки, независимо от номера схемы.
+	RevisionRoom        bool // Дополнительные цифры ревизии не занимают место заметок.
 	PayloadHash         [32]byte
 	DataSchema          int
 	CEF                 string
@@ -42,13 +43,31 @@ func CheckDataTransition(from, to DataContract, selected [32]byte, profile Profi
 	if selected == [32]byte{} || to.PayloadHash != selected {
 		return errors.New("комплект не совпадает с выбранным выпуском")
 	}
-	if from.InstallSchema != 1 || !from.Protocol.Supported() || to.InstallSchema != 1 || !to.Protocol.Supported() {
+	if from.InstallSchema != 1 || !from.Protocol.Supported() {
 		return errors.New("несовместимый формат установки, запускателя или описи")
 	}
-	if from.DataSchema != 1 || to.DataSchema != 1 || profile.DataSchema != 1 || !profile.Clean {
+	if from.DataSchema != 1 {
 		return errors.New("совместимость данных не доказана или перенос не завершён")
 	}
-	if strings.TrimSpace(from.CEF) == "" || from.CEF != to.CEF || profile.CEF != from.CEF {
+	if from.CEF != to.CEF {
+		return errors.New("не подтверждена совместимость профиля CEF")
+	}
+	// До подтверждения замены любая из двух версий должна прочитать данные.
+	to.PreservesExtensions = from.PreservesExtensions && to.PreservesExtensions
+	to.RevisionRoom = from.RevisionRoom && to.RevisionRoom
+	return to.CheckProfile(profile, tasks)
+}
+
+// CheckProfile проверяет читаемость данных владельцем профиля. Сам комплект
+// и его подписанная опись проверяются вызывающей стороной отдельно.
+func (reader DataContract) CheckProfile(profile ProfileState, tasks *notestore.Store) error {
+	if reader.InstallSchema != 1 || !reader.Protocol.Supported() {
+		return errors.New("несовместимый формат установки, запускателя или описи")
+	}
+	if reader.DataSchema != 1 || profile.DataSchema != 1 || !profile.Clean {
+		return errors.New("совместимость данных не доказана или перенос не завершён")
+	}
+	if strings.TrimSpace(reader.CEF) == "" || profile.CEF != reader.CEF {
 		return errors.New("не подтверждена совместимость профиля CEF")
 	}
 	if !filepath.IsAbs(profile.Directory) {
@@ -68,10 +87,7 @@ func CheckDataTransition(from, to DataContract, selected [32]byte, profile Profi
 	if tasks == nil {
 		return errors.New("нет владельца каталога задач")
 	}
-	if from.PreservesExtensions && to.PreservesExtensions {
-		return tasks.CheckExtendedTransition(profile.EditorScope)
-	}
-	return tasks.CheckTransition(profile.EditorScope)
+	return tasks.CheckRelease(profile.EditorScope, reader.PreservesExtensions, reader.RevisionRoom)
 }
 
 // ReadMonitor распознаёт единственный формат без номера версии. Проверка

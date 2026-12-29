@@ -123,7 +123,7 @@ export function createBackground({ settings, palette, runtime, shot, fieldTime, 
   function apply() {
     body.classList.toggle('iri-ui', settings.glassUi === 'on' || (settings.glassUi === 'auto' && settings.backdrop === 'iridescent'));
     if (body.classList.contains('iri-ui')) syncIriUi();
-    Field.setQuality(settings.quality, settings.backdrop === 'fluted' || settings.backdrop === 'iridescent');
+    Field.setBackdrop(settings.backdrop);
   }
 
   function step(dt) {

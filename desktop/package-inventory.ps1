@@ -42,6 +42,7 @@ $errors = $null
 [void][System.Management.Automation.Language.Parser]::ParseFile('__SCRIPT__', [ref]$null, [ref]$errors)
 if ($errors.Count) { throw $errors[0].Message }
 '@
+if ([regex]::Matches($check, '__SCRIPT__').Count -ne 1) { throw 'Ожидался один путь в шаблоне проверки автозапуска.' }
 $check = $check.Replace('__SCRIPT__', $scriptFile.Replace("'", "''"))
 & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($check)))
 if ($LASTEXITCODE) { throw 'Windows PowerShell не смог разобрать Autostart-DayOnDisplay.ps1.' }

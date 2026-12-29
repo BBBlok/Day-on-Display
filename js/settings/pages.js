@@ -341,7 +341,6 @@ import { taskStatusKey } from '../tasks/client.js';
         h('p', 's-note', null, msg('note.cardColors')),
         row(msg('background.glassUi'), setting('glassUi', [['auto', msg('option.auto')], ['on', msg('background.glassUiOn')], ['off', msg('option.off')]])),
         h('p', 's-note', null, msg('background.glassUiHint')),
-        row(msg('settings.quality'), setting('quality', [['low', msg('option.low')], ['balanced', msg('option.balanced')], ['high', msg('option.high')]])),
         ...profileTransferControls({ I, controls, profileTransfer, restoreStatus }),
       ]],
       ['background', msg('tabs.background'), createBackgroundPage({ I, controls, settings: settingsState, set: setSetting, defaults, background, reveal })],

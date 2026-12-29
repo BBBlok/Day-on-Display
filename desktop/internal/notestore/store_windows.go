@@ -116,17 +116,17 @@ func (store *Store) Read() (Snapshot, error) {
 
 // CheckTransition сверяет область черновика и проверяет ключи до нормализации JSON.
 func (store *Store) CheckTransition(editorScope string) error {
-	return store.checkTransition(editorScope, false)
+	return store.CheckRelease(editorScope, false, false)
 }
 
 // CheckExtendedTransition допустим только для сборок, сохраняющих extensions.
 func (store *Store) CheckExtendedTransition(editorScope string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
 	return store.checkTransition(editorScope, true)
 }
 
 func (store *Store) checkTransition(editorScope string, extended bool) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
 	key, err := ProfileKey(store.dir)
 	if err != nil {
 		return err
@@ -135,10 +135,39 @@ func (store *Store) checkTransition(editorScope string, extended bool) error {
 		return errors.New("изменился путь к задачам и области черновика")
 	}
 	doc, err := store.read(true)
-	if err == nil && !extended && len(doc.extensions) != 0 {
+	if err != nil {
+		return err
+	}
+	if !extended && len(doc.extensions) != 0 {
 		return errors.New("целевая версия не сохраняет расширения задач")
 	}
-	return err
+	return nil
+}
+
+// CheckRelease проверяет также резерв. readFile уже учитывает цифры ревизии.
+// Для прежнего формата нужен ещё абсолютный предел компактного документа.
+func (store *Store) CheckRelease(editorScope string, extended, revisionRoom bool) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if err := store.checkTransition(editorScope, extended); err != nil {
+		return err
+	}
+	for _, name := range []string{"notes.json", backupFile} {
+		raw, _, err := readFile(filepath.Join(store.dir, name))
+		if errors.Is(err, os.ErrNotExist) && (name == backupFile || store.state.Snapshot.Missing) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !revisionRoom && len(raw) > MaxBytes {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, raw); err != nil || compact.Len() > MaxBytes {
+				return ErrTooLarge
+			}
+		}
+	}
+	return nil
 }
 
 func (store *Store) read(strict bool) (document, error) {
@@ -185,10 +214,13 @@ func (store *Store) read(strict bool) (document, error) {
 }
 
 func (store *Store) Save(raw []byte) (Snapshot, error) {
-	if len(raw) > MaxBytes {
+	if len(raw) > MaxWireBytes {
 		return Snapshot{}, ErrTooLarge
 	}
 	incoming, err := parseDocument(raw)
+	if len(raw) > documentLimit(incoming.revision) {
+		return Snapshot{}, ErrTooLarge
+	}
 	if err != nil {
 		return Snapshot{}, err
 	}

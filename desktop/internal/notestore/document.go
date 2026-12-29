@@ -15,7 +15,15 @@ import (
 	"unicode/utf8"
 )
 
+// В лимит входит одна цифра revision. Остальные цифры добавляет хранилище.
 const MaxBytes = 2 * 1024 * 1024
+const MaxWireBytes = MaxBytes + 15
+const maxNotes = 499
+
+func documentLimit(revision int64) int {
+	return MaxBytes + len(strconv.FormatInt(revision, 10)) - 1
+}
+
 const maxRevision = 9007199254740991
 
 var (
@@ -290,6 +298,7 @@ func parseNotes(raw []byte, strict bool) (document, error) {
 	}
 	revision, err := strconv.ParseInt(value.field("revision").atom, 10, 64)
 	notes := value.field("notes").array
+	// Существующие документы v1 с 500 задачами остаются читаемыми.
 	if value.field("version").atom != "1" || err != nil || revision < 0 || revision > maxRevision || notes == nil || len(notes) > 500 {
 		return document{}, ErrInvalidDocument
 	}
@@ -334,13 +343,24 @@ func parseNotes(raw []byte, strict bool) (document, error) {
 	}
 	var out bytes.Buffer
 	value.appendTo(&out)
-	if out.Len() > MaxBytes {
-		return document{}, ErrInvalidDocument
+	if out.Len() > documentLimit(revision) {
+		return document{}, ErrTooLarge
 	}
 	return document{json: out.String(), revision: revision, notes: notes, extensions: extensions}, nil
 }
 
 func (d document) next(current document) (string, error) {
+	if len(d.notes) > maxNotes {
+		existing := make(map[string]bool, len(current.notes))
+		for _, note := range current.notes {
+			existing[note.field("id").atom] = true
+		}
+		for _, note := range d.notes {
+			if !existing[note.field("id").atom] {
+				return "", ErrInvalidDocument
+			}
+		}
+	}
 	var out bytes.Buffer
 	out.WriteString("{\"version\":1,\"revision\":")
 	out.WriteString(strconv.FormatInt(d.revision+1, 10))
@@ -366,7 +386,7 @@ func (d document) next(current document) (string, error) {
 		note.appendTo(&out)
 	}
 	out.WriteString("]}")
-	if out.Len() > MaxBytes {
+	if out.Len() > documentLimit(d.revision+1) {
 		return "", ErrTooLarge
 	}
 	return out.String(), nil

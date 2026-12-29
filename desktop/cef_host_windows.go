@@ -31,6 +31,7 @@ import (
 
 type cefProbe struct {
 	generation   int
+	trace        sceneTrace
 	process      windows.Handle
 	job          windows.Handle
 	pid          uint32
@@ -42,6 +43,7 @@ type cefProbe struct {
 	cancel       context.CancelFunc
 	fail         context.CancelCauseFunc
 	readDone     chan struct{}
+	shutdown     bool // Записывает читатель pipe, проверяем только после readDone.
 	forced       bool
 	result       error
 	bridge       *cefTasksBridge
@@ -55,6 +57,7 @@ type cefRole string
 const (
 	cefPrototypeRole cefRole = "scene"
 	cefSceneRole     cefRole = "wallpaper"
+	cefWindowsRole   cefRole = "windows"
 	cefPanelRole     cefRole = "controls"
 	cefEditorRole    cefRole = "editor"
 )
@@ -164,15 +167,17 @@ func startCEFProbe(ctx context.Context, dir, profile, fault string, window uintp
 		ProcThreadAttributeList: attributes.List(),
 	}
 	executable := filepath.Join(dir, install.CEFExe)
+	assets := filepath.Join(dir, string(role))
+	if role == cefWindowsRole {
+		assets = dir
+	}
 	args := []string{executable, fmt.Sprintf("--dod-parent=%d", window), fmt.Sprintf("--dod-input=%d", in.Fd()),
 		fmt.Sprintf("--dod-output=%d", out.Fd()), fmt.Sprintf("--dod-generation=%d", generation),
-		"--dod-profile=" + profile, "--dod-assets=" + filepath.Join(dir, string(role)), "--dod-role=" + string(role)}
+		"--dod-profile=" + profile, "--dod-assets=" + assets, "--dod-role=" + string(role)}
 	if cefIsolated {
 		args = append(args, "--dod-no-log")
 	}
-	if role == cefEditorRole && bridge.editorAppearance().Light {
-		args = append(args, "--dod-editor-light")
-	}
+
 	if fault != "" {
 		args = append(args, "--dod-test-fault="+fault)
 	}
@@ -187,23 +192,24 @@ func startCEFProbe(ctx context.Context, dir, profile, fault string, window uintp
 	}
 	windows.CloseHandle(process.Thread)
 	processMark := "cef.process"
-	if role == cefPanelRole {
-		processMark = "cef.panel.process"
-	} else if role == cefEditorRole {
-		processMark = "cef.editor.process"
+	if role == cefWindowsRole {
+		processMark = "cef.windows.process"
 	}
 	sceneTrace{attempt: generation}.mark(processMark, process.ProcessId)
 	ctx, fail := context.WithCancelCause(ctx)
-	probe := &cefProbe{generation: generation, process: process.Process, job: job, pid: process.ProcessId,
+	probe := &cefProbe{generation: generation, trace: sceneTrace{attempt: generation}, process: process.Process, job: job, pid: process.ProcessId,
 		commands: make(chan string, 32), sizes: make(chan rectangle, 1), events: make(chan string, 64), finished: make(chan struct{}), cancel: func() { fail(nil) }, fail: fail, readDone: make(chan struct{}),
 		bridge: bridge, role: role, window: window, requests: make(chan struct{}, 4)}
+	if role == cefWindowsRole {
+		bridge.windows.input = command
+	}
 	probe.logLifecycle("start")
 	go probe.read(ctx, events)
 	if bridge != nil && bridge.nativeData != "" && (role == cefSceneRole || role == cefEditorRole) {
 		probe.tasksChanged = make(chan struct{}, 1)
 		go probe.watchTasks(ctx)
 	}
-	go probe.write(ctx, command)
+	go func() { defer command.Close(); probe.write(ctx, command) }()
 	cefTree.add(probe)
 	liveJobs.Add(1)
 	go probe.supervise(ctx)
@@ -239,7 +245,6 @@ func (probe *cefProbe) watchTasks(ctx context.Context) {
 }
 
 func (probe *cefProbe) write(ctx context.Context, file *os.File) {
-	defer file.Close()
 	for {
 		var command string
 		select {
@@ -284,56 +289,77 @@ func (probe *cefProbe) read(ctx context.Context, file *os.File) {
 	reader.Buffer(make([]byte, 256), 3*1024*1024)
 	for reader.Scan() {
 		event, valid := strings.CutPrefix(reader.Text(), prefix)
-		if valid && (probe.role == cefSceneRole || probe.role == cefEditorRole) {
-			if payload, ok := strings.CutPrefix(event, "task "); ok {
-				probe.request(ctx, payload)
-				continue
-			}
-			if raw, ok := strings.CutPrefix(event, "signal "); ok && probe.role == cefSceneRole {
-				event = cefSceneSignal(raw)
-				if event == "" {
-					continue
+		if valid && event == "shutdown" {
+			probe.shutdown = true
+		}
+		if probe.role == cefWindowsRole {
+			if valid {
+				switch event {
+				case "close-accepted", "shutdown":
+					probe.logLifecycle(event)
+				case "initialization-failed":
+					probe.fail(errors.New("не удалось запустить CEF окон"))
 				}
-				valid = true
-			} else {
-				valid = validCEFEvent(probe.role, event)
+			} else if !probe.bridge.windows.route(reader.Text()) {
+				probe.fail(errors.New("неверный адрес окна CEF"))
+				return
 			}
-		} else if valid && probe.role == cefPanelRole && strings.HasPrefix(event, "control ") {
-			_, valid = parseControlRequest(strings.TrimPrefix(event, "control "))
-			if !valid {
-				continue
-			}
-		} else {
-			valid = valid && validCEFEvent(probe.role, event)
+			continue
 		}
-		if !valid {
-			probe.fail(errors.New("неизвестное сообщение CEF"))
-			return
-		}
-		name, _, _ := strings.Cut(event, " ")
-		prefix := "cef."
-		if probe.role == cefPanelRole {
-			prefix += "panel."
-		} else if probe.role == cefEditorRole {
-			prefix += "editor."
-		}
-		sceneTrace{attempt: probe.generation}.mark(prefix+name, nil)
-		switch name {
-		case "close-accepted", "closed", "shutdown":
-			probe.logLifecycle(name)
-		}
-		select {
-		case probe.events <- event:
-			if probe.window != 0 && probe.wakesWindow(name) {
-				postMessage.Call(probe.window, wmPollRequested, 0, 0)
-			}
-		default:
-			probe.fail(errors.New("очередь событий CEF переполнена"))
-			return
-		}
+		probe.deliver(ctx, event, valid)
 	}
 	if err := reader.Err(); err != nil {
 		probe.fail(fmt.Errorf("читать события CEF: %w", err))
+	}
+}
+
+func (probe *cefProbe) deliver(ctx context.Context, event string, valid bool) {
+	if valid && (probe.role == cefSceneRole || probe.role == cefEditorRole) {
+		if payload, ok := strings.CutPrefix(event, "task "); ok {
+			probe.request(ctx, payload)
+			return
+		}
+		if raw, ok := strings.CutPrefix(event, "signal "); ok && probe.role == cefSceneRole {
+			event = cefSceneSignal(raw)
+			if event == "" {
+				return
+			}
+			valid = true
+		} else {
+			valid = validCEFEvent(probe.role, event)
+		}
+	} else if valid && probe.role == cefPanelRole && strings.HasPrefix(event, "control ") {
+		_, valid = parseControlRequest(strings.TrimPrefix(event, "control "))
+		if !valid {
+			return
+		}
+	} else {
+		valid = valid && validCEFEvent(probe.role, event)
+	}
+	if !valid {
+		probe.fail(errors.New("неизвестное сообщение CEF"))
+		return
+	}
+	name, _, _ := strings.Cut(event, " ")
+	prefix := "cef."
+	if probe.role == cefPanelRole {
+		prefix += "panel."
+	} else if probe.role == cefEditorRole {
+		prefix += "editor."
+	}
+	probe.trace.mark(prefix+name, nil)
+	switch name {
+	case "close-accepted", "closed", "shutdown":
+		probe.logLifecycle(name)
+	}
+	select {
+	case probe.events <- event:
+		if probe.window != 0 && probe.wakesWindow(name) {
+			postMessage.Call(probe.window, wmPollRequested, 0, 0)
+		}
+	default:
+		probe.fail(errors.New("очередь событий CEF переполнена"))
+		return
 	}
 }
 
@@ -565,17 +591,21 @@ func (probe *cefProbe) closeAndWait() {
 	<-probe.finished
 }
 
+// Пустой Job означает только отсутствие процессов. Сброс профиля
+// подтверждает сам браузер после возврата из CefShutdown.
+func (probe *cefProbe) cleanShutdown(empty bool) bool {
+	return empty && !probe.forced && probe.result == nil && probe.shutdown
+}
+
 func (probe *cefProbe) supervise(ctx context.Context) {
 	defer close(probe.finished)
 	empty := false
 	defer func() {
-		if !empty || probe.forced {
+		<-probe.readDone
+		if !probe.cleanShutdown(empty) {
 			unsafeExit.Store(true)
 		}
 		liveJobs.Add(-1)
-	}()
-	defer func() {
-		<-probe.readDone
 		if probe.result != nil {
 			probe.logLifecycle(fmt.Sprintf("error=%v", probe.result))
 		}
@@ -852,6 +882,38 @@ func cefHideDesktopHost(host *hostWindow) error {
 	return nil
 }
 
+// Команды сцены не являются этапами запуска. Даже отклонённая команда не попадает в seen.
+func (session *desktopSession) handleSceneCommand(ctx context.Context, event, dir string, shown, smoke, ready bool, supporters *supportView, av *desktopAV) bool {
+	if event == "guide" {
+		if shown && !smoke && !cefOpenDefault(filepath.Join(dir, "README.md")) {
+			log.Print("Не удалось открыть инструкцию комплекта CEF")
+		}
+		return true
+	}
+	if args, ok := strings.CutPrefix(event, "support "); ok {
+		if session != nil && shown && ready {
+			supporters.visibility(ctx, session.support, args)
+		}
+		return true
+	}
+	if operation, ok := strings.CutPrefix(event, "release-read "); ok {
+		if session != nil && shown {
+			session.readRelease(operation)
+		}
+		return true
+	}
+	if value, ok := strings.CutPrefix(event, "media "); ok {
+		if av != nil && shown {
+			var command mediaCommand
+			if json.Unmarshal([]byte(value), &command) == nil {
+				av.command(command)
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func runCEFWindow(ctx context.Context, session *desktopSession, dir, profile, mode string, generation int, trayWindow uintptr,
 	full bool, bridge *cefTasksBridge, expectTasks, verifyRecovery bool, properties hostState, settings *cefDesktopSettings, av *desktopAV,
 	profileFixture string, readyAt *time.Time) (err error) {
@@ -1057,31 +1119,7 @@ func runCEFWindow(ctx context.Context, session *desktopSession, dir, profile, mo
 				closeWindow(failure)
 				return
 			}
-			if event == "guide" {
-				if shown && !smoke && !cefOpenDefault(filepath.Join(dir, "README.md")) {
-					log.Print("Не удалось открыть инструкцию комплекта CEF")
-				}
-				continue
-			}
-			if args, ok := strings.CutPrefix(event, "support "); ok {
-				if session != nil && shown && seen["scene-ready"] {
-					supporters.visibility(ctx, session.support, args)
-				}
-				continue
-			}
-			if operation, ok := strings.CutPrefix(event, "release-read "); ok {
-				if session != nil && shown {
-					session.readRelease(operation)
-				}
-				continue
-			}
-			if value, ok := strings.CutPrefix(event, "media "); ok {
-				if av != nil && shown {
-					var command mediaCommand
-					if json.Unmarshal([]byte(value), &command) == nil {
-						av.command(command)
-					}
-				}
+			if session.handleSceneCommand(ctx, event, dir, shown, smoke, seen["scene-ready"], &supporters, av) {
 				continue
 			}
 			if value, ok := strings.CutPrefix(event, "geometry "); ok {
@@ -1479,6 +1517,65 @@ func updateHost(candidate, installed bool, mode, version string) bool {
 	return candidate && installed && mode == "desktop" && err == nil
 }
 
+// Проверка обновлений ждёт готовности сцены. При раннем выходе ждать запуска проверки не нужно.
+func (session *desktopSession) prepareUpdates(ctx context.Context, bridge *cefTasksBridge, packageDir, profileDir string, logon bool) func() {
+	trial := challenge != ""
+	if trial {
+		session.updateProblem("committing")
+	}
+	session.apply = func(id string) {
+		if worker := session.worker.Load(); worker != nil {
+			session.requestUpdate(ctx, bridge, logon, id, worker)
+		}
+	}
+	var done chan struct{}
+	session.onSceneReady = func() {
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			if trial && !channel.WaitForCommit(ctx, filepath.Dir(packageDir)) {
+				session.updateProblem("recovery")
+				return
+			}
+			r, err := install.UpdateRecord(filepath.Dir(packageDir), productVersion)
+			if err != nil {
+				session.updateProblem("repair")
+				log.Print("Обновления: установка не подтверждена")
+				return
+			}
+			session.loadRelease(r, filepath.Dir(profileDir))
+			worker, err := channel.NewWorker(ctx, filepath.Dir(profileDir), r)
+			session.configureUpdates(ctx, bridge, r, worker)
+			if err != nil {
+				log.Print("Обновления: кеш недоступен")
+				return
+			}
+			if worker != nil {
+				worker.Run(ctx)
+			}
+		}()
+	}
+	return func() {
+		session.stop()
+		if done != nil {
+			<-done
+		}
+		session.waitUpdates()
+	}
+}
+
+func (session *desktopSession) waitForShell(ctx context.Context) {
+	session.setWallpaper(wallpaperStatus{state: "starting", detail: windowsText("Ожидаю рабочий стол Windows", "Waiting for the Windows desktop", "Esperando al escritorio de Windows")})
+	shellContext, cancel := context.WithTimeout(ctx, 30*time.Second)
+	sceneTrace{}.mark("shell.begin", nil)
+	err := waitForLogonShell(shellContext, 250*time.Millisecond, traceShellReady())
+	cancel()
+	sceneTrace{}.mark("shell.end", err == nil)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("Не подтверждена готовность оболочки Windows: %v. Продолжаю запуск", err)
+	}
+}
+
 func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(string) *support.Client) error {
 	mode := flag.String("mode", cefDefaultMode, "desktop или window")
 	profile := flag.String("profile", "", "отдельный профиль CEF")
@@ -1648,7 +1745,7 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 		}
 		var seal func() error
 		if e == nil {
-			seal, e = channel.OpenSession(filepath.Dir(profileDir), filepath.Dir(packageDir), &openProfile, challenge == "")
+			seal, e = channel.OpenSession(filepath.Dir(profileDir), filepath.Dir(packageDir), &openProfile, challenge)
 		}
 		if e != nil {
 			problem := channel.ProfileProblem(e)
@@ -1721,45 +1818,8 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 		session.support = openSupport(filepath.Join(filepath.Dir(profileDir), "Support"))
 	}
 	if updateHost(cefCandidate, installedHost, *mode, productVersion) {
-		trial := challenge != ""
-		if trial {
-			session.updateProblem("committing")
-		}
-		session.apply = func(id string) { session.requestUpdate(ctx, bridge, logon, id) }
-		var done chan struct{}
-		session.onSceneReady = func() {
-			done = make(chan struct{})
-			go func() {
-				defer close(done)
-				if trial && !channel.WaitForCommit(ctx, filepath.Dir(packageDir)) {
-					session.updateProblem("recovery")
-					return
-				}
-				r, err := install.UpdateRecord(filepath.Dir(packageDir), productVersion)
-				if err != nil {
-					session.updateProblem("repair")
-					log.Print("Обновления: установка не подтверждена")
-					return
-				}
-				session.loadRelease(r, filepath.Dir(profileDir))
-				worker, err := channel.NewWorker(ctx, filepath.Dir(profileDir), r)
-				session.configureUpdates(ctx, bridge, r, worker)
-				if err != nil {
-					log.Print("Обновления: кеш недоступен")
-					return
-				}
-				if worker != nil {
-					worker.Run(ctx)
-				}
-			}()
-		}
-		defer func() {
-			stop()
-			if done != nil {
-				<-done
-			}
-			session.waitUpdates()
-		}()
+		finishUpdates := session.prepareUpdates(ctx, bridge, packageDir, profileDir, logon)
+		defer finishUpdates()
 	}
 	if installedHost && openProfile.Directory != "" && !openProfile.Clean {
 		bridge.state.Store(apiOffline)
@@ -1780,10 +1840,16 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 		} else {
 			done := make(chan struct{})
 			editor := &cefEditor{dir: filepath.Dir(executable), profile: filepath.Join(profileDir, "editor"), scope: key,
-				bridge: bridge, requests: make(chan cefEditorRequest, 8), exitRequests: make(chan chan bool), done: done,
+				bridge: bridge, requests: make(chan cefEditorRequest, 8), exitRequests: make(chan editorExitRequest), done: done,
 				fixture: *mode == "smoke-editor"}
 			bridge.editor = editor
-			session.allowTrayExit = func() bool { return editor.prepareExit(ctx) }
+			session.allowTrayExit = func() bool {
+				if !editor.prepareExit(ctx) {
+					return false
+				}
+				bridge.frozen.Store(true)
+				return true
+			}
 			if editor.fixture {
 				editor.fixtureResult = make(chan error, 1)
 			}
@@ -1881,15 +1947,7 @@ func cefProbeMain(parent context.Context, mainAt time.Time, openSupport func(str
 		defer func() { stop(); <-panelDone }()
 	}
 	if logon {
-		session.setWallpaper(wallpaperStatus{state: "starting", detail: windowsText("Ожидаю рабочий стол Windows", "Waiting for the Windows desktop", "Esperando al escritorio de Windows")})
-		shellContext, cancel := context.WithTimeout(ctx, 30*time.Second)
-		sceneTrace{}.mark("shell.begin", nil)
-		err := waitForLogonShell(shellContext, 250*time.Millisecond, traceShellReady())
-		cancel()
-		sceneTrace{}.mark("shell.end", err == nil)
-		if err != nil && ctx.Err() == nil {
-			log.Printf("Не подтверждена готовность оболочки Windows: %v. Продолжаю запуск", err)
-		}
+		session.waitForShell(ctx)
 	}
 	var recovery cefRecovery
 	for generation := 1; ctx.Err() == nil; generation++ {

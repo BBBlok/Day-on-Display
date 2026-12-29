@@ -1,10 +1,16 @@
 package install
 
 import (
-	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/sys/windows"
 )
+
+// При повторе очистки проверяем каждый оставшийся файл бывшей установки.
+func (r Record) VerifyRemainingPayload(path, dir, cef string) error {
+	return r.inspectFiles(path, dir, cef, nil, true)
+}
 
 // После записи намерения отсутствующие файлы могли быть удалены прошлой попыткой.
 // Каждый оставшийся файл всё равно сверяем с исходной описью.

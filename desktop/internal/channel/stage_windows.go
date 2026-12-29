@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"day-on-display/desktop/internal/install"
+	"golang.org/x/sys/windows"
 )
 
 // Нулевой ReadyAt означает только зарезервированную операцию.
@@ -44,35 +45,94 @@ func (p Preparation) matches(dir, name string) bool {
 	return e == nil && string(b) == p.marker()
 }
 
-func (w *Worker) discard(p Preparation) {
-	w.removeStage(p, false)
+func (h history) stageJournal(r install.Record) journal {
+	p := *h.Stage
+	return journal{Old: r, Stage: p, Proof: evidence{h.Cursors[p.Cursor.Channel], h.Body, h.Signature}, Consent: h.Pending}
 }
-func (w *Worker) removeStage(p Preparation, confirmed bool) {
-	dir, err := p.dir(w.current.Root)
-	if err != nil || p.SourceHash != w.current.PayloadHash {
-		return
+
+// Одновременно бывает только один комплект. Отдельная запись переживает
+// замену подписанной пары в state.json и никогда не разрешает установку.
+const cleanupFile = "cleanup.json"
+
+func (c cache) queueCleanup(j journal) error {
+	return writeState(c.dir, cleanupFile, j)
+}
+
+// Вызывается только после снятия активной подготовки. Если процесс остановился
+// до записи state.json, приоритет остаётся за исходным состоянием.
+func (c cache) retryCleanup(r install.Record, v Verifier) error {
+	var held pins
+	defer held.close()
+	if err := held.directory(c.dir); err != nil {
+		return err
 	}
-	var locked pins
-	defer locked.close()
-	if locked.directory(filepath.Dir(dir)) != nil || ordinary(dir, true) != nil || !p.matches(dir, "request") {
-		return
+	path := filepath.Join(c.dir, cleanupFile)
+	var j journal
+	if err := readState(path, &j); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
 	}
-	// Обычная отмена подготовки никогда не владеет резервом переключения.
-	if !confirmed {
-		if _, e := os.Lstat(filepath.Join(dir, "backup")); !os.IsNotExist(e) {
-			return
+	if err := j.cleanup(r, v); err != nil {
+		return err
+	}
+	base := filepath.Join(r.Root, "staging")
+	if found, err := existsDir(base); err != nil {
+		return err
+	} else if found {
+		if err = os.Remove(base); err != nil {
+			return err
 		}
 	}
-	// Удаляем только собственный уникальный каталог. Не следуем за ссылками.
-	if err = filepath.WalkDir(dir, func(path string, d os.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		return ordinary(path, d.IsDir())
-	}); err != nil {
-		return
+	return os.Remove(path)
+}
+
+func (j journal) cleanup(r install.Record, v Verifier) error {
+	if _, err := os.Lstat(filepath.Join(r.Root, switchFile)); !os.IsNotExist(err) {
+		return errors.New("не завершено переключение версии")
 	}
-	os.RemoveAll(dir)
+	p := j.Stage
+	if j.Old.ID != r.ID || j.Old.Root != r.Root || p.SourceHash != j.Old.PayloadHash || p.Cursor != j.Proof.Cursor {
+		return errors.New("чужая подготовка")
+	}
+	dir, err := p.dir(r.Root)
+	if err != nil {
+		return err
+	}
+	found, err := existsDir(dir)
+	if err != nil || !found {
+		return err
+	}
+	s, err := j.selection(v)
+	if err != nil || s.target.PayloadSHA256 != p.PayloadHash {
+		return errors.New("не подтверждена опись подготовки")
+	}
+	target := j.target(s)
+	want := j.Old
+	var switched *journal
+	switch j.Phase {
+	case "":
+	case "trial":
+		// Старый помощник мог убрать журнал сразу после фиксации.
+		// Сверяем фактический результат, прежде чем разрешить уборку.
+		if j.Old.Version != "0.0.1-dev.2" || r != target {
+			return errors.New("переход с dev.2 не подтверждён")
+		}
+		j.Phase = "confirmed"
+		want = target
+		switched = &j
+	case "confirmed":
+		want = target
+		switched = &j
+	case "restore":
+		switched = &j
+	default:
+		return errors.New("неизвестная фаза очистки")
+	}
+	if want.PayloadHash != r.PayloadHash || want.Version != r.Version || want.Architecture != r.Architecture || want.LauncherHash != r.LauncherHash {
+		return errors.New("изменилась установка")
+	}
+	return removePrepared(dir, p, target, switched)
 }
 
 func checkPE(path, arch string) error {
@@ -200,6 +260,61 @@ func stageSpace(c cache, root, tmp string, a int64, t Target) error {
 	return nil
 }
 
+// Перенос каталога атомарен в пределах одного тома. Даже если родитель
+// погибнет посреди распаковки, временные файлы Inno останутся вне установки.
+func stageParent(root, tmp string) string {
+	if rel, err := filepath.Rel(root, tmp); err == nil && rel != "." && !filepath.IsLocal(rel) {
+		return tmp
+	}
+	return filepath.Dir(root)
+}
+
+// Setup протокола 1 принимает только <корень>\staging\<ID>\files.
+// Готовим для него отдельный корень с собственной блокировкой. В реальную
+// установку переносим сразу всю операцию с проверенной описью и маркерами.
+func (w *Worker) unpack(ctx context.Context, s Selection, exe, tmp string, p Preparation, dir string) error {
+	scratch := filepath.Join(tmp, "dod-"+p.ID)
+	if err := os.Mkdir(scratch, 0700); err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	var held pins
+	defer held.close()
+	if err := held.directory(scratch); err != nil {
+		return err
+	}
+	lock, err := install.Lock(scratch)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(lock)
+	if err = writeState(scratch, "install.json", w.current); err != nil {
+		return err
+	}
+	work, err := p.dir(scratch)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(work, 0700); err != nil {
+		return err
+	}
+	if err = os.WriteFile(filepath.Join(work, "request"), []byte(p.marker()), 0600); err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	if err = runStage(runCtx, exe, scratch, work, p.ID); err != nil {
+		return err
+	}
+	if err = s.verifyStage(ctx, p, work); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return moveTree(work, dir)
+}
+
 func (w *Worker) checkSource(s Selection) (int64, error) {
 	a := w.current
 	r, err := install.UpdateRecord(a.Root, a.Version)
@@ -213,7 +328,13 @@ func (w *Worker) checkSource(s Selection) (int64, error) {
 	return payloadSize(path)
 }
 
-func (w *Worker) resume(ctx context.Context, s Selection) error {
+func (w *Worker) resume(ctx context.Context, s Selection) (err error) {
+	defer func() {
+		if err != nil && ctx.Err() == nil && w.verifiedID != "" {
+			w.verifiedID = ""
+			w.publish(true)
+		}
+	}()
 	p := *w.state.Stage
 	dir, err := p.dir(w.current.Root)
 	if err != nil || p.SourceHash != w.current.PayloadHash || p.Cursor != w.Status().Cursor || p.ReadyAt <= 0 {
@@ -242,7 +363,7 @@ func (w *Worker) Prepare(parent context.Context, expected Cursor) error {
 	if !w.current.AutoCheck {
 		return errors.New("автоматическая подготовка отключена")
 	}
-	return w.prepare(ctx, expected)
+	return w.packageResult(ctx, w.prepare(ctx, expected), ErrPreparation)
 }
 
 func (w *Worker) prepare(ctx context.Context, expected Cursor) error {
@@ -254,17 +375,30 @@ func (w *Worker) prepare(ctx context.Context, expected Cursor) error {
 		if err = w.resume(ctx, s); err == nil {
 			return nil
 		}
-		w.verifiedID = ""
-		w.publish(true)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		h := w.state
+		h.Stage = nil
+		if err = w.commit(ctx, h); err != nil {
+			return err
+		}
+	}
+	if err = w.cache.retryCleanup(w.current, w.source); err != nil {
+		return err
 	}
 	root := w.current.Root
+	tmp := stageParent(root, os.TempDir())
 	var locked pins
 	defer locked.close()
-	for _, d := range []string{root, filepath.Join(root, "app"), filepath.Dir(exe), os.TempDir()} {
+	for _, d := range []string{root, filepath.Join(root, "app"), filepath.Dir(exe)} {
 		if err = locked.directory(d); err != nil {
+			return err
+		}
+	}
+	// Родитель самой установки уже удерживается вместе с root.
+	if tmp != filepath.Dir(root) {
+		if err = locked.directory(tmp); err != nil {
 			return err
 		}
 	}
@@ -280,7 +414,7 @@ func (w *Worker) prepare(ctx context.Context, expected Cursor) error {
 	if err != nil {
 		return err
 	}
-	if err = stageSpace(w.cache, root, os.TempDir(), a, s.target); err != nil {
+	if err = stageSpace(w.cache, root, tmp, a, s.target); err != nil {
 		return err
 	}
 	var token [16]byte
@@ -297,7 +431,12 @@ func (w *Worker) prepare(ctx context.Context, expected Cursor) error {
 	if err = locked.directory(base); err != nil {
 		return err
 	}
-	if err = os.Mkdir(dir, 0700); err != nil {
+	h := w.state
+	h.Stage = &p
+	if err = w.commit(ctx, h); err != nil {
+		return err
+	}
+	if err = w.unpack(ctx, s, exe, tmp, p, dir); err != nil {
 		return err
 	}
 	// До коммита готовности у операции нет потребителя. При отмене снимаем
@@ -306,35 +445,12 @@ func (w *Worker) prepare(ctx context.Context, expected Cursor) error {
 	defer func() {
 		if !published {
 			locked.close()
-			w.discard(p)
+			if removePrepared(dir, p, (journal{Old: w.current}).target(s), nil) == nil {
+				os.Remove(base)
+			}
 		}
 	}()
 	if err = locked.directory(dir); err != nil {
-		return err
-	}
-	request := filepath.Join(dir, "request")
-	f, err := os.OpenFile(request, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	_, err = io.WriteString(f, p.marker())
-	if e := f.Close(); err == nil {
-		err = e
-	}
-	if err != nil {
-		return err
-	}
-	h := w.state
-	h.Stage = &p
-	if err = w.commit(ctx, h); err != nil {
-		return err
-	}
-	runCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
-	defer cancel()
-	if err = runStage(runCtx, exe, root, dir, p.ID); err != nil {
-		return err
-	}
-	if err = s.verifyStage(ctx, p, dir); err != nil {
 		return err
 	}
 	if _, err = w.checkSource(s); err != nil {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -123,7 +124,7 @@ func runCEFPanel(ctx context.Context, stop context.CancelFunc, app *desktopApp, 
 	if err != nil {
 		return err
 	}
-	panel := &cefPanel{desktopControls: controls, dir: dir, profile: filepath.Join(profile, "controls"), bridge: bridge, settings: settings, fixture: fixture}
+	panel := &cefPanel{desktopControls: controls, dir: dir, profile: filepath.Join(profile, "editor"), bridge: bridge, settings: settings, fixture: fixture}
 	controls.panel = panel
 	app.session.attachPanel(controls.window)
 	defer app.session.attachPanel(0)
@@ -161,8 +162,7 @@ func (panel *cefPanel) start() {
 	if panel.fixture {
 		fault = "panel-fixture"
 	}
-	probe, err := startCEFProbe(context.WithoutCancel(panel.ctx), panel.dir, panel.profile, fault,
-		panel.window, panel.generation, cefPanelRole, nil)
+	probe, err := panel.bridge.openWindow(panel.dir, panel.profile, fault, panel.window, cefPanelRole, panel.generation)
 	if err != nil {
 		panel.failure = err
 		return
@@ -384,7 +384,7 @@ func (panel *cefPanel) tick() {
 		panel.processView = processView{}
 		panel.showDiagnostics(false)
 		panel.probe.send("focus")
-		sceneTrace{attempt: panel.generation}.mark("cef.panel.ready", nil)
+		panel.probe.trace.mark("cef.panel.ready", nil)
 		panel.renderJournal(true)
 	}
 	panel.renderState()
@@ -392,4 +392,140 @@ func (panel *cefPanel) tick() {
 		panel.send(map[string]any{"type": "processes", "text": panel.processView.text})
 	}
 	panel.renderJournal(false)
+}
+
+// У двух окон один Job и один браузерный процесс. В pipe поколение 1
+// принадлежит самому процессу, остальные номера не переиспользуются в сеансе.
+type cefWindowGroup struct {
+	lifecycle sync.Mutex
+	mu        sync.Mutex
+	owner     *cefProbe
+	input     *os.File
+	next      int
+	windows   map[int]*cefWindow
+}
+
+type cefWindow struct {
+	*cefProbe
+	ctx context.Context
+}
+
+func (bridge *cefTasksBridge) openWindow(dir, profile, fault string, hwnd uintptr, role cefRole, attempt int) (*cefProbe, error) {
+	if role != cefPanelRole && role != cefEditorRole {
+		return nil, errors.New("неверная роль окна")
+	}
+	g := &bridge.windows
+	g.lifecycle.Lock()
+	defer g.lifecycle.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.owner == nil {
+		owner, err := startCEFProbe(context.Background(), dir, profile, "", hwnd, 1, cefWindowsRole, bridge)
+		if err != nil {
+			return nil, err
+		}
+		g.owner = owner
+		g.windows = make(map[int]*cefWindow)
+		g.next = 1
+	}
+	g.next++
+	owner := g.owner
+	ctx, fail := context.WithCancelCause(context.Background())
+	// Адрес в pipe действует до выхода общего процесса. Номер открытия
+	// для диагностики считает сама панель или редактор за весь сеанс.
+	p := &cefProbe{pid: owner.pid, job: owner.job, window: hwnd, generation: g.next, trace: sceneTrace{attempt: attempt}, role: role, bridge: bridge,
+		cancel: func() { fail(nil) }, fail: fail, commands: make(chan string, 32), sizes: make(chan rectangle, 1),
+		events: make(chan string, 64), finished: make(chan struct{}), readDone: make(chan struct{}), requests: make(chan struct{}, 4)}
+	w := &cefWindow{p, ctx}
+	g.windows[g.next] = w
+	p.logLifecycle("start")
+	light := 0
+	if role == cefEditorRole {
+		if bridge.editorAppearance().Light {
+			light = 1
+		}
+		if bridge.nativeData != "" {
+			p.tasksChanged = make(chan struct{}, 1)
+			go p.watchTasks(ctx)
+		}
+	}
+	// Каждая команда целиком отправляется одним Write. Все окна используют
+	// один os.File, сериализующий записи, в том числе крупные ответы редактору.
+	input := g.input
+	go func() {
+		if _, err := fmt.Fprintf(input, "1 %d open %s %d %d %s\n", p.generation, role, hwnd, light, fault); err != nil {
+			owner.fail(err)
+			return
+		}
+		p.write(ctx, input)
+	}()
+	go g.wait(w, owner)
+	return p, nil
+}
+
+func (g *cefWindowGroup) route(frame string) bool {
+	body, ok := strings.CutPrefix(frame, "1 ")
+	number, event, split := strings.Cut(body, " ")
+	id, err := strconv.Atoi(number)
+	if !ok || !split || err != nil || id < 2 {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w := g.windows[id]
+	if w == nil {
+		return id <= g.next
+	}
+	select {
+	case <-w.readDone:
+		return true
+	default:
+	}
+	w.deliver(w.ctx, event, true)
+	if event == "closed" {
+		close(w.readDone)
+	}
+	return true
+}
+
+func (g *cefWindowGroup) wait(w *cefWindow, owner *cefProbe) {
+	defer close(w.finished)
+	select {
+	case <-w.ctx.Done():
+		select {
+		case <-w.readDone:
+		case <-owner.finished:
+		case <-time.After(5 * time.Second):
+			owner.fail(errors.New("окно CEF не подтвердило закрытие"))
+			<-owner.finished
+		}
+	case <-w.readDone:
+	case <-owner.finished:
+	}
+	if cause := context.Cause(w.ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		w.result = cause
+	}
+	w.cancel()
+	// Пока старый процесс освобождает профиль, запрещаем новое открытие.
+	// Чтение последних сообщений из pipe должно продолжаться до самого EOF.
+	g.lifecycle.Lock()
+	defer g.lifecycle.Unlock()
+	g.mu.Lock()
+	delete(g.windows, w.generation)
+	close(w.events)
+	last := len(g.windows) == 0
+	if last {
+		g.owner = nil
+		g.input = nil
+	}
+	g.mu.Unlock()
+	if last {
+		owner.cancel()
+		<-owner.finished
+	}
+	select {
+	case <-owner.finished:
+		w.result = errors.Join(w.result, owner.result)
+	default:
+	}
 }

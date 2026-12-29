@@ -1125,9 +1125,10 @@
         L.fill(0, 0, n);
         R.fill(0, 0, n);
         let any = false;
+        const smoothing = 1 - Math.exp(-n / (0.4 * sr));
         for (const k of KEYS) {
           const s = lv[k], from = s.cur;
-          let to = from + (s.target - from) * (1 - Math.exp(-n / (0.4 * sr)));
+          let to = from + (s.target - from) * smoothing;
           if (Math.abs(to - s.target) < 1e-4) to = s.target;
           s.cur = to;
           if (from < 1e-4 && to < 1e-4) continue;

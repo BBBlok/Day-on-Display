@@ -35,18 +35,20 @@ type updateView struct {
 
 // Защищается session.mu. Сетевые операции и запись файлов выполняются вне блокировки.
 type updatePanel struct {
-	ctx     context.Context
-	bridge  *cefTasksBridge
-	record  install.Record
-	busy    bool
-	problem string
-	cancel  context.CancelFunc
+	ctx          context.Context
+	bridge       *cefTasksBridge
+	record       install.Record
+	busy         bool
+	problem      string
+	problemStage string
+	cancel       context.CancelFunc
 }
 
 func (s *desktopSession) updateProblem(problem string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.updates.problem = problem
+	s.updates.problemStage = ""
 }
 
 func (s *desktopSession) configureUpdates(ctx context.Context, b *cefTasksBridge, r install.Record, w *channel.Worker) {
@@ -109,7 +111,14 @@ func (s *desktopSession) updateView() updateView {
 	}
 	v.Channel = v.Installed
 	if w := s.worker.Load(); w != nil {
-		v.setStatus(w.Status())
+		st := w.Status()
+		switch v.Error {
+		case "editor", "pending", "stale", "incompatible", "notesTooLarge":
+			if p.problemStage != st.Ready.ID {
+				v.Error = ""
+			}
+		}
+		v.setStatus(st)
 	}
 	return v
 }
@@ -118,12 +127,27 @@ func (v *updateView) setStatus(st channel.Status) {
 	v.Available = true
 	v.AutoCheck = st.AutoCheck
 	v.Automatic = st.AutoCheck && st.AutoInstall
+	// Отказ при попытке применения не должен скрывать новую ошибку проверки.
+	switch v.Error {
+	case "editor", "pending", "stale", "incompatible", "notesTooLarge":
+		if st.CheckError != nil || st.CheckFailed && st.AutoCheck {
+			v.Error = ""
+		}
+	}
 	if v.Error == "" && !v.Busy {
 		switch {
+		case errors.Is(st.CheckError, channel.ErrDownload):
+			v.Error = "downloadFailed"
+		case errors.Is(st.CheckError, channel.ErrNoSpace):
+			v.Error = "noSpace"
+		case errors.Is(st.CheckError, channel.ErrPreparation):
+			v.Error = "stageFailed"
 		case errors.Is(st.CheckError, channel.ErrSignature):
 			v.Error = "signature"
 		case errors.Is(st.CheckError, channel.ErrEmpty):
 			v.Error = "empty"
+		case errors.Is(st.CheckError, notestore.ErrTooLarge):
+			v.Error = "notesTooLarge"
 		case errors.Is(st.CheckError, notestore.ErrCorrupt):
 			v.Error = "notesInvalid"
 		case errors.Is(st.CheckError, notestore.ErrRead), errors.Is(st.CheckError, notestore.ErrClosed):
@@ -201,6 +225,7 @@ func (s *desktopSession) handleUpdate(r controlRequest) {
 		return
 	}
 	p.problem = ""
+	p.problemStage = ""
 	p.busy = true
 	ctx := p.ctx
 	if r.Type == "update-switch" {
@@ -228,7 +253,7 @@ func (p updatePanel) checkCandidate(v channel.Verified) error {
 		return notestore.ErrClosed
 	}
 	if err := v.CheckPreview(p.record, openProfile, store); err != nil {
-		if errors.Is(err, notestore.ErrCorrupt) || errors.Is(err, notestore.ErrRead) || errors.Is(err, notestore.ErrClosed) {
+		if errors.Is(err, notestore.ErrTooLarge) || errors.Is(err, notestore.ErrCorrupt) || errors.Is(err, notestore.ErrRead) || errors.Is(err, notestore.ErrClosed) {
 			return err
 		}
 		return channel.ErrIncompatible

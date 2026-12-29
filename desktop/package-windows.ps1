@@ -54,6 +54,78 @@ function Assert-NormalDirectory([string]$path) {
   }
 }
 
+function Move-VerifiedPackage($result, $output, $previous, $name, $report) {
+  $oldLocal = Join-Path $previous 'local'
+  $newLocal = Join-Path $result 'local'
+  Assert-NormalDirectory $output
+  Assert-NormalDirectory (Join-Path $output 'local')
+  if (Test-Path -LiteralPath $newLocal) { throw 'В новом комплекте уже есть local.' }
+  if (Test-Path -LiteralPath $previous) { throw "Путь резерва занят: $previous" }
+  if (Test-Path -LiteralPath $output) { Move-Item -LiteralPath $output -Destination $previous }
+  $moved = $false
+  try {
+    if (Test-Path -LiteralPath $oldLocal) { Move-Item -LiteralPath $oldLocal -Destination $newLocal }
+    Move-Item -LiteralPath $result -Destination $output
+    $moved = $true
+    $hashes = Get-FileHash -LiteralPath (Join-Path $output 'DayOnDisplay.exe'),(Join-Path $output $name) -Algorithm SHA256
+    if ($hashes[0].Hash -ne $report.launcherSha256) { throw 'После переноса изменился SHA-256 запускателя.' }
+    if ($hashes[1].Hash -ne $report.setupSha256) { throw 'После переноса изменился SHA-256 Setup.' }
+  } catch {
+    if ($moved) { Move-Item -LiteralPath $output -Destination $result }
+    if (Test-Path -LiteralPath $newLocal) { Move-Item -LiteralPath $newLocal -Destination $oldLocal }
+    if (Test-Path -LiteralPath $previous) { Move-Item -LiteralPath $previous -Destination $output }
+    throw
+  }
+  return $hashes
+}
+
+function Remove-BuildWorkspace {
+  foreach ($path in $work,$stage,$temporary) { Assert-NormalDirectory $path }
+  if ((Split-Path -Parent $temporary) -ine $stage -or (Split-Path -Leaf $temporary) -notmatch '^build-[0-9a-f]{32}$') {
+    throw "Небезопасный путь временного каталога: $temporary"
+  }
+  # В каталоге этой операции после переноса остаются только исходники Go и прежний комплект.
+  $allowed = @{}
+  foreach ($file in (Get-ChildItem -Path "$PSScriptRoot/*.go","$PSScriptRoot/cmd/launcher/*.go" -File) +
+                    @(Get-ChildItem -LiteralPath "$PSScriptRoot/internal" -Force -Recurse)) {
+    $allowed['go-src' + $file.FullName.Substring($PSScriptRoot.Length)] = $file.PSIsContainer
+  }
+  foreach ($dir in 'go-src','go-src\internal','go-src\controls','go-src\cmd','go-src\cmd\launcher','previous','previous\payload') {
+    $allowed[$dir] = $true
+  }
+  foreach ($file in 'go.mod','go.sum','media_helper.ps1','controls\icon.png') { $allowed["go-src\$file"] = $false }
+  foreach ($dir in 'go-src','go-src\cmd\launcher') {
+    foreach ($file in 'product-version.h','day-on-display.ico',"desktop_manifest_windows_$($target.GoArch).syso") {
+      $allowed["$dir\$file"] = $false
+    }
+  }
+  foreach ($file in $name,'DayOnDisplay.exe','Uninstall.exe','payload.json','package-audit.json') { $allowed["previous\$file"] = $false }
+  foreach ($file in $inventory) {
+    $path = Join-Path 'previous\payload' $file.path
+    $allowed[$path] = $false
+    $allowed[(Split-Path -Parent $path)] = $true
+  }
+  # Не спускаемся в ссылки. До конца проверки ничего не удаляем.
+  $dirs = [Collections.Generic.List[string]]::new()
+  $dirs.Add($temporary)
+  $files = [Collections.Generic.List[string]]::new()
+  for ($i = 0; $i -lt $dirs.Count; $i++) {
+    foreach ($item in Get-ChildItem -LiteralPath $dirs[$i] -Force) {
+      $relative = $item.FullName.Substring($temporary.Length + 1)
+      if ($item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+          !$allowed.ContainsKey($relative) -or $allowed[$relative] -ne $item.PSIsContainer) {
+        throw "Посторонний объект или ссылка: $relative"
+      }
+      if ($item.PSIsContainer) { $dirs.Add($item.FullName) } else { $files.Add($item.FullName) }
+    }
+  }
+  if (Test-Path -LiteralPath $previous) {
+    & "$PSScriptRoot/verify-setup.ps1" -Package $previous -Architecture $Architecture | Out-Null
+  }
+  foreach ($file in $files) { Remove-Item -LiteralPath $file -Force }
+  for ($i = $dirs.Count - 1; $i -ge 0; $i--) { [IO.Directory]::Delete($dirs[$i]) }
+}
+
 $suffix = if ($Architecture -eq 'x64') { '' } else { "-$Architecture" }
 $stage = Join-Path $work "cef-stage08$suffix"
 $output = if ($suffix) { Join-Path $work "package$suffix" } else { Join-Path $root 'build' }
@@ -162,30 +234,14 @@ try {
   [IO.File]::WriteAllText((Join-Path $result 'package-audit.json'), ($report | ConvertTo-Json -Depth 5))
   & "$PSScriptRoot/verify-setup.ps1" -Package $result -Architecture $Architecture | Out-Null
 
-  $oldLocal = Join-Path $previous 'local'
-  $newLocal = Join-Path $result 'local'
-  if (Test-Path -LiteralPath $output) { Move-Item -LiteralPath $output -Destination $previous }
-  try {
-    if (Test-Path -LiteralPath $oldLocal) { Move-Item -LiteralPath $oldLocal -Destination $newLocal }
-    Move-Item -LiteralPath $result -Destination $output
-  } catch {
-    if (Test-Path -LiteralPath $newLocal) { Move-Item -LiteralPath $newLocal -Destination $oldLocal }
-    if (Test-Path -LiteralPath $previous) { Move-Item -LiteralPath $previous -Destination $output }
-    throw
-  }
-  $hashes = Get-FileHash -LiteralPath $outputExe,(Join-Path $output $name) -Algorithm SHA256
-  if ($hashes[1].Hash -ne $report.setupSha256) { throw 'После переноса изменился SHA-256 Setup.' }
+  $hashes = Move-VerifiedPackage $result $output $previous $name $report
+  try { Remove-BuildWorkspace } catch { Write-Warning "Очистка остановлена. Проверьте $temporary. $_" }
+} catch {
+  if ($temporary) { Write-Warning "Проверьте материалы незавершённой сборки в $temporary" }
+  throw
 } finally {
   $env:GOOS, $env:GOARCH, $env:GOMODCACHE = $oldOS, $oldArch, $oldModules
-  try {
-    if ($temporary -and (!(Test-Path -LiteralPath $previous) -or (Test-Path -LiteralPath $outputExe))) {
-      Assert-NormalDirectory $temporary
-      if ((Split-Path -Parent $temporary) -ine $stage) { throw "Небезопасный путь временного каталога: $temporary" }
-      Remove-Item -LiteralPath $temporary -Recurse -Force
-    } elseif ($temporary) {
-      Write-Warning "Прежняя сборка сохранена в $previous"
-    }
-  } finally { $guard.Dispose() }
+  $guard.Dispose()
 }
 Write-Host "Сборка $Architecture готова."
 foreach ($file in $hashes) {

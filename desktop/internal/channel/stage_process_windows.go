@@ -90,17 +90,12 @@ func stageEnvironment(dir string) []uint16 {
 // Inno запускает дочерний Setup.tmp. Оба процесса входят в задание с момента
 // создания, иначе при отмене дочерний процесс мог бы продолжить запись.
 func runStage(ctx context.Context, exe, root, dir, id string) error {
-	tmp := filepath.Join(os.TempDir(), "dod-"+id)
-	if err := os.Mkdir(tmp, 0700); err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
 	var locked pins
 	defer locked.close()
-	if err := locked.directory(tmp); err != nil {
+	if err := locked.directory(dir); err != nil {
 		return err
 	}
-	env := stageEnvironment(tmp)
+	env := stageEnvironment(root)
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return err

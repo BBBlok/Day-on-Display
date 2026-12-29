@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 
 	"day-on-display/desktop/internal/channel"
+	"day-on-display/desktop/internal/install"
+	"day-on-display/desktop/internal/notestore"
 	"day-on-display/desktop/internal/support"
 )
 
@@ -14,16 +17,21 @@ type wallpaperStatus struct {
 	attempt       int
 }
 
-// Кнопку подключает панель. Обычный выход допускает отказ от правок,
-// поэтому открытый редактор сначала должен закончить сохранение и закрыться.
-func (s *desktopSession) requestUpdate(ctx context.Context, b *cefTasksBridge, logon bool, id string) {
+type updateCandidate interface {
+	Status() channel.Status
+	Preflight(context.Context, string, install.ProfileState, *notestore.Store) error
+}
+
+// Обновление откладывается при открытом редакторе. До его ответа
+// запрещаем только новые открытия, чтобы не сорвать автосохранение.
+func (s *desktopSession) requestUpdate(ctx context.Context, b *cefTasksBridge, logon bool, id string, w updateCandidate) {
 	s.mu.Lock()
-	w := s.worker.Load()
 	if w == nil || s.exitPending || s.exiting || s.updates.busy {
 		s.mu.Unlock()
 		return
 	}
-	if id == "" || id != w.Status().Ready.ID {
+	s.updates.problemStage = w.Status().Ready.ID
+	if id == "" || id != s.updates.problemStage {
 		s.updates.problem = "stale"
 		s.mu.Unlock()
 		return
@@ -39,30 +47,47 @@ func (s *desktopSession) requestUpdate(ctx context.Context, b *cefTasksBridge, l
 		return
 	}
 	s.updates.problem = ""
+	s.exitRefused = false
 	background := logon && s.panel == 0
 	s.exitPending = true
 	s.mu.Unlock()
 	go func() {
-		ok := w.Preflight(ctx, id, openProfile, b.store.Load()) == nil
+		err := w.Preflight(ctx, id, openProfile, b.store.Load())
+		ok := err == nil
 		problem := "incompatible"
+		if errors.Is(err, notestore.ErrTooLarge) {
+			problem = "notesTooLarge"
+		}
 		if ok {
-			b.frozen.Store(true)
 			b.editor.updating.Store(true)
 			problem = "editor"
-			ok = b.inflight.Load() == 0 && b.editor.prepareExit(ctx) && profileSettled.Load() && !unsafeExit.Load()
+			ok = b.editor.askExit(ctx, true)
+			if ok {
+				b.frozen.Store(true)
+			}
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.exitPending = false
-		if w.Status().Ready.ID != id {
-			ok = false
-			problem = "stale"
+		ready := w.Status().Ready.ID
+		if s.exiting {
+			return
 		}
-		if !ok || s.exiting {
+		switch {
+		case ctx.Err() != nil:
+			ok, problem = false, ""
+		case ready != id:
+			ok, problem = false, "stale"
+		case !profileSettled.Load() || unsafeExit.Load() || b.inflight.Load() != 0:
+			ok, problem = false, "pending"
+		}
+		if !ok {
 			s.updates.problem = problem
-			b.editor.updating.Store(false)
+			s.updates.problemStage = ready
 			b.frozen.Store(false)
-			s.exitRefused = true
+			b.editor.updating.Store(false)
+			// Сообщение об отмене выхода относится только к обычному выходу из трея.
+			s.exitRefused = false
 			return
 		}
 		s.exiting = true

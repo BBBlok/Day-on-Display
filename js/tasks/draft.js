@@ -59,9 +59,10 @@ export function createEditorDraft(root, scope) {
   }
 
   async function write(snapshot) {
-    const db = database || await open;
+    // Форма продолжает меняться. Фиксируем снимок до первого await, даже при открытии базы.
     const raw = snapshot === null ? null : JSON.stringify(snapshot);
     if (raw !== null && (!validDraft(snapshot) || new TextEncoder().encode(raw).length > maxBytes)) throw new Error('draft_invalid');
+    const db = database || await open;
     return new Promise((resolve, reject) => {
       const transaction = db.transaction('draft', 'readwrite', { durability: 'strict' });
       if (transaction.durability !== 'strict') {

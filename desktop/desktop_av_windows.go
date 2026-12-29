@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"slices"
 	"sync"
 	"time"
 )
@@ -140,6 +141,11 @@ func (av *desktopAV) publishSpectrum(bins []float64) {
 		}
 		av.bins = nil
 	} else {
+		// Повтор тишины не влияет на затухание. Любой сигнал обновляет таймер анализатора.
+		var silence [2 * spectrumBands]float64
+		if slices.Equal(bins, silence[:]) && slices.Equal(av.bins, silence[:]) {
+			return
+		}
 		av.bins = append(av.bins[:0], bins...)
 	}
 	av.binsSeq++

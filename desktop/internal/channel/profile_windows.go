@@ -47,6 +47,7 @@ type seal struct {
 	State       install.ProfileState
 	Fingerprint string
 	Session     string `json:"session,omitempty"`
+	Trial       string `json:"trial,omitempty"`
 }
 
 const profileProof = "profile-state.json"
@@ -220,26 +221,36 @@ func expectedProfile(data, cef string) (install.ProfileState, error) {
 }
 
 func (proof seal) matches(expected install.ProfileState) bool {
-	if proof.Session != "" || proof.State != expected {
+	if proof.Session != "" || proof.Trial != "" || proof.State != expected {
 		return false
 	}
 	hash, err := fingerprint(expected.Directory)
 	return err == nil && hash == proof.Fingerprint
 }
 
-func profileState(data, id, cef string) (install.ProfileState, error) {
-	expected, e := expectedProfile(data, cef)
+func profileForTransition(data, id, cef, trial string, store *notestore.Store) (install.ProfileState, error) {
+	profile, e := expectedProfile(data, cef)
 	if e != nil {
-		return expected, e
+		return profile, e
 	}
 	var proof seal
 	if e = readState(filepath.Join(data, profileProof), &proof); e != nil {
-		return expected, e
+		return profile, e
 	}
-	if proof.ID != id || !proof.matches(expected) {
-		return expected, errors.New("не подтверждено происхождение профиля")
+	if proof.ID != id || !proof.recognized(profile) {
+		return profile, install.ErrSavedProfile
 	}
-	return expected, nil
+	if proof.Session != "" {
+		// Под блокировкой разрешаем только продолжение этой пробы. На диске
+		// сеанс остаётся незакрытым до штатного выхода следующего хоста.
+		if trial == "" || proof.Trial != trial {
+			return profile, install.ErrSavedProfile
+		}
+		if e = checkSessionData(data, profile, &proof, store); e != nil {
+			return profile, e
+		}
+	}
+	return profile, nil
 }
 
 // Сеанс с известной привязкой можно открыть снова, но применять к нему
@@ -261,7 +272,7 @@ func (proof seal) recognized(state install.ProfileState) bool {
 	return err == nil
 }
 
-func checkSessionData(data string, state install.ProfileState, proof *seal) error {
+func checkSessionData(data string, state install.ProfileState, proof *seal, store *notestore.Store) error {
 	marker := filepath.Join(state.Directory, "dod-cef-probe.profile")
 	if err := ordinary(marker, false); err == nil {
 		proof.HadMarker = true
@@ -277,12 +288,15 @@ func checkSessionData(data string, state install.ProfileState, proof *seal) erro
 	if err := held.directory(dir); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	store, err := notestore.OpenExpected(dir, proof.HadNotes)
-	if err != nil {
-		return err
+	if store == nil {
+		var err error
+		store, err = notestore.OpenExpected(dir, proof.HadNotes)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
 	}
-	defer store.Close()
-	if err = store.CheckExtendedTransition(state.EditorScope); err != nil {
+	if err := store.CheckExtendedTransition(state.EditorScope); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "notes.json")); err == nil {
@@ -295,11 +309,21 @@ func checkSessionData(data string, state install.ProfileState, proof *seal) erro
 
 // Владелец удерживает блокировку установки и общего профиля до закрытия CEF.
 func BeginProfile(data, root string, out *install.ProfileState) (func() error, error) {
-	return OpenSession(data, root, out, false)
+	return openSession(data, root, out, false, "")
 }
 
 // В пробном запуске обновления и при перепривязке частичный успех запрещён.
-func OpenSession(data, root string, out *install.ProfileState, allowOffline bool) (func() error, error) {
+func OpenSession(data, root string, out *install.ProfileState, challenge string) (func() error, error) {
+	trial, _, _ := strings.Cut(challenge, ".")
+	if challenge != "" {
+		if err := preserveTrialManifest(data, root, trial, production); err != nil {
+			return nil, err
+		}
+	}
+	return openSession(data, root, out, challenge == "", trial)
+}
+
+func openSession(data, root string, out *install.ProfileState, allowOffline bool, trial string) (func() error, error) {
 	var r install.Record
 	if err := readState(filepath.Join(root, "install.json"), &r); err != nil {
 		return nil, err
@@ -344,12 +368,13 @@ func OpenSession(data, root string, out *install.ProfileState, allowOffline bool
 			return nil, install.ErrSavedProfile
 		}
 	}
-	err = checkSessionData(data, state, &proof)
+	err = checkSessionData(data, state, &proof, nil)
 	if err != nil && !(allowOffline && !r.ProfilePending && errors.Is(err, notestore.ErrCorrupt)) {
 		return nil, err
 	}
 	offline := err != nil
 	proof.Session = rand.Text()
+	proof.Trial = trial
 	proof.State.Clean = false
 	if err = writeState(data, profileProof, proof); err != nil {
 		return nil, err
@@ -364,7 +389,7 @@ func OpenSession(data, root string, out *install.ProfileState, allowOffline bool
 		if e := readState(path, &opened); e != nil || opened != proof {
 			return install.ErrSavedProfile
 		}
-		if e := checkSessionData(data, state, &opened); e != nil {
+		if e := checkSessionData(data, state, &opened, nil); e != nil {
 			return e
 		}
 		hash, e := fingerprint(state.Directory)
@@ -372,44 +397,32 @@ func OpenSession(data, root string, out *install.ProfileState, allowOffline bool
 			return e
 		}
 		opened.State = state
-		opened.Session = ""
+		opened.Session, opened.Trial = "", ""
 		opened.Fingerprint = hash
 		return writeState(data, profileProof, opened)
 	}, nil
 }
-func (s Selection) dataCheck(data string, a install.Record, reverse bool, store *notestore.Store) error {
-	profile, e := profileState(data, a.ID, s.release.CEF)
+func (s Selection) dataCheck(data string, a install.Record, phase string, store *notestore.Store, trial string) error {
+	profile, e := profileForTransition(data, a.ID, s.release.CEF, trial, store)
 	if e != nil {
 		return e
 	}
-	if store == nil {
-		store, e = notestore.Open(filepath.Join(data, "Tasks"))
-		if e != nil {
-			return e
-		}
-		defer store.Close()
+	if phase == "confirmed" {
+		// После ready возврата к A уже нет. B могла сохранить полный список
+		// с новой цифрой ревизии до повторного запуска помощника.
+		return s.reader().CheckProfile(profile, store)
 	}
-	if err := s.compatible(a, reverse, store, profile); err != nil {
-		return err
-	}
-	if !reverse {
-		return s.compatible(a, true, store, profile)
-	}
-	return nil
+	return s.compatible(a, phase != "", store, profile)
 }
 func (s Selection) compatible(a install.Record, reverse bool, store *notestore.Store, profile install.ProfileState) error {
-	old := install.DataContract{PreservesExtensions: a.Version != "0.0.1-dev.1", DataSchema: 1, CEF: s.release.CEF, Protocol: a.Protocol, InstallSchema: a.Schema}
+	old := install.DataContract{PreservesExtensions: a.Version != "0.0.1-dev.1", RevisionRoom: revisionRoom(a.Version), DataSchema: 1, CEF: s.release.CEF, Protocol: a.Protocol, InstallSchema: a.Schema}
 	if _, e := hex.Decode(old.PayloadHash[:], []byte(a.PayloadHash)); e != nil {
 		return e
 	}
-	next := old
+	next := s.reader()
 	if _, e := hex.Decode(next.PayloadHash[:], []byte(s.target.PayloadSHA256)); e != nil {
 		return e
 	}
-	next.PreservesExtensions = s.release.PreservesExtensions
-	next.DataSchema = s.release.DataSchema
-	next.Protocol = s.release.Protocol
-	next.InstallSchema = s.release.InstallSchema
 	if reverse {
 		return install.CheckDataTransition(next, old, old.PayloadHash, profile, store)
 	}

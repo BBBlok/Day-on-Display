@@ -43,7 +43,7 @@ func checkSpace(dir string, size int64) error {
 		return err
 	}
 	if free < uint64(size)+(1<<20) {
-		return errors.New("недостаточно места для загрузки")
+		return windows.ERROR_DISK_FULL
 	}
 	return nil
 }
@@ -63,6 +63,10 @@ func ordinary(path string, dir bool) error {
 	return nil
 }
 
+func cacheDirectory(root, id string) string {
+	return filepath.Join(root, "Updates", fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
+}
+
 func openCache(root, id string) (cache, history, error) {
 	return openCacheFor(root, id, Cursor{})
 }
@@ -76,9 +80,8 @@ func openCacheFor(root, id string, required Cursor) (cache, history, error) {
 	if err := held.directory(root); err != nil {
 		return cache{}, history{}, err
 	}
-	dir := root
-	for _, part := range []string{"Updates", fmt.Sprintf("%x", sha256.Sum256([]byte(id)))} {
-		dir = filepath.Join(dir, part)
+	dir := cacheDirectory(root, id)
+	for _, dir := range []string{filepath.Dir(dir), dir} {
 		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
 			return cache{}, history{}, err
 		}

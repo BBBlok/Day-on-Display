@@ -352,13 +352,12 @@ import { createSettingsScroll } from './scroll.js';
     function wake() {
       const mode = runtimeState.settingsButton;
       // Скрытие общей кнопки не запрещает открытие панели шестерёнками карточек.
-      wrap.classList.toggle('is-off', mode === 'hidden' && !open && !notice.unread());
+      const unread = notice.unread();
+      wrap.classList.toggle('is-off', mode === 'hidden' && !open && !unread);
       wrap.classList.remove('is-idle');
       clearTimeout(idleTimer);
-      if (notice.unread() || mode !== 'auto' || runtimeState.editing) return;
-      idleTimer = setTimeout(() => {
-        if (!open && !hovering) wrap.classList.add('is-idle');
-      }, 2600);
+      if (open || hovering || unread || mode !== 'auto' || runtimeState.editing) return;
+      idleTimer = setTimeout(() => wrap.classList.add('is-idle'), 2600);
     }
     window.addEventListener('mousemove', wake);
 

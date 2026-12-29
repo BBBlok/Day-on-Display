@@ -282,12 +282,21 @@ func (u updater) resolve(current install.Record, j journal, args []string, lock 
 		if err := u.boundary("event"); err != nil {
 			return err
 		}
+		if !ok {
+			j.Phase = "restore"
+		}
+		if err := c.queueCleanup(j); err != nil {
+			return err
+		}
 		if err := os.Remove(filepath.Join(root, switchFile)); err != nil {
 			return err
 		}
 		held.close()
-		held = nil
-		(&Worker{current: a}).removeStage(j.Stage, ok)
+		owner := a
+		if ok {
+			owner = b
+		}
+		_ = c.retryCleanup(owner, u.source)
 		return nil
 	}
 	if fresh {
@@ -304,7 +313,7 @@ func (u updater) resolve(current install.Record, j journal, args []string, lock 
 			return false, os.Remove(filepath.Join(root, switchFile))
 		}
 		defer store.Close()
-		if e = s.dataCheck(u.data, a, false, store); e != nil {
+		if e = s.dataCheck(u.data, a, "", store, ""); e != nil {
 			return false, os.Remove(filepath.Join(root, switchFile))
 		}
 		if e = u.boundary("before-old"); e != nil {
@@ -366,6 +375,31 @@ func (u updater) resolve(current install.Record, j journal, args []string, lock 
 			return false, err
 		}
 	}
+	// Готовая B ещё владеет профилем. При возобновлении или возврате
+	// сначала исключаем живой хост и редактор до конца операции.
+	if !fresh || j.Phase != "confirmed" {
+		profileLock, err := install.LockProfile(u.data)
+		if err != nil {
+			return false, err
+		}
+		defer windows.CloseHandle(profileLock)
+		store, err := notestore.Open(filepath.Join(u.data, "Tasks"))
+		if err != nil {
+			return false, err
+		}
+		defer store.Close()
+		trial := ""
+		switch j.Phase {
+		case "trial", "confirmed", "closed", "restore":
+			trial = j.Stage.ID
+		case "move-old", "move-new":
+		default:
+			return false, fmt.Errorf("неизвестная фаза %q", j.Phase)
+		}
+		if e = s.dataCheck(u.data, a, j.Phase, store, trial); e != nil {
+			return false, fmt.Errorf("не подтверждена сохранность задач и настроек: %w", e)
+		}
+	}
 	switch j.Phase {
 	case "confirmed":
 		for _, name := range entries {
@@ -381,55 +415,12 @@ func (u updater) resolve(current install.Record, j journal, args []string, lock 
 		if e = proof.VerifyInstalled(b, j.Stage.Cursor, newManifest, app); e != nil {
 			return true, e
 		}
-		if !fresh {
-			if e = s.dataCheck(u.data, a, false, nil); e != nil {
-				return false, e
-			}
-		}
-		if e = writeState(root, "installed-proof.json", j.Proof); e != nil {
+		if e = u.commitConfirmed(j, b, newManifest); e != nil {
 			return true, e
-		}
-		f, e := pinnedFile(newManifest)
-		if e != nil {
-			return true, e
-		}
-		e = (cache{dir: root}).replace(context.Background(), rand.Text()+".part", "payload.json", func(w io.Writer) error { _, err := io.Copy(w, f); return err })
-		f.Close()
-		if e != nil {
-			return true, e
-		}
-		if u.checkpoint != nil {
-			if e = u.checkpoint("payload"); e != nil {
-				return true, e
-			}
-		}
-		if e = writeState(root, "install.json", b); e != nil {
-			return true, e
-		}
-		if u.checkpoint != nil {
-			if e = u.checkpoint("record"); e != nil {
-				return true, e
-			}
-		}
-		if e = u.registration(a, b, true); e != nil {
-			return true, e
-		}
-		if u.checkpoint != nil {
-			if e = u.checkpoint("registration"); e != nil {
-				return true, e
-			}
 		}
 		return fresh, finish(true)
 	case "move-old", "move-new", "trial", "restore", "closed":
 		// До фиксации A остаётся авторитетной. Не угадываем, успел ли завершиться MoveFileEx.
-		store, err := notestore.Open(filepath.Join(u.data, "Tasks"))
-		if err != nil {
-			return false, err
-		}
-		defer store.Close()
-		if e = s.dataCheck(u.data, a, true, store); e != nil {
-			return false, fmt.Errorf("возврат может привести к потере задач или настроек: %w", e)
-		}
 		if e = u.changeEntries(a, b, dir, false); e != nil {
 			return false, e
 		}
@@ -488,4 +479,110 @@ func (u updater) resolve(current install.Record, j journal, args []string, lock 
 	default:
 		return false, fmt.Errorf("неизвестная фаза %q", j.Phase)
 	}
+}
+
+func copyManifest(src, dir, name string) error {
+	f, err := pinnedFile(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return (cache{dir: dir}).replace(context.Background(), rand.Text()+".part", name, func(w io.Writer) error {
+		_, err := io.Copy(w, f)
+		return err
+	})
+}
+
+// Старый помощник dev.2 заменяет опись сразу после сигнала ready.
+// Пробный хост сохраняет её заранее под блокировкой этой же установки.
+func preserveTrialManifest(data, root, trial string, v Verifier) error {
+	var j journal
+	if err := readState(filepath.Join(root, switchFile), &j); err != nil {
+		if os.IsNotExist(err) && v.laboratory && trial == "initial" {
+			return nil
+		}
+		return err
+	}
+	if j.Phase != "trial" || j.Stage.ID != trial || j.Old.Root != root || j.Stage.SourceHash != j.Old.PayloadHash {
+		return errors.New("чужой пробный запуск")
+	}
+	s, err := j.selection(v)
+	if err != nil || s.target.PayloadSHA256 != j.Stage.PayloadHash {
+		return errors.New("не подтверждена цель пробного запуска")
+	}
+	var current install.Record
+	if err = readState(filepath.Join(root, "install.json"), &current); err != nil || current != j.Old {
+		return errors.New("изменилась исходная установка")
+	}
+	if err = j.preserveManifest(); err != nil {
+		return err
+	}
+	// dev.2 снимает switch.json до очистки резерва. На случай сбоя между
+	// этими действиями оставляем доказательство операции, а не право установки.
+	if current.Version == "0.0.1-dev.2" {
+		c, h, err := openCacheFor(data, current.ID, j.Stage.Cursor)
+		if err != nil {
+			return err
+		}
+		if h.Stage == nil || *h.Stage != j.Stage {
+			return errors.New("пробный запуск не соответствует подготовленному обновлению")
+		}
+		return c.queueCleanup(j)
+	}
+	return nil
+}
+
+func (j journal) preserveManifest() error {
+	dir, err := j.Stage.dir(j.Old.Root)
+	if err != nil {
+		return err
+	}
+	var held pins
+	defer held.close()
+	if err = held.directory(dir); err != nil {
+		return err
+	}
+	if !j.Stage.matches(dir, "request") || !j.Stage.matches(dir, "complete") {
+		return errors.New("не подтверждена подготовка обновления")
+	}
+	const name = "previous-payload.json"
+	saved := filepath.Join(dir, name)
+	if err = readVerifiedState(saved, &stageInventory{}, j.Old.PayloadHash); !os.IsNotExist(err) {
+		return err
+	}
+	src := filepath.Join(j.Old.Root, "payload.json")
+	if err = readVerifiedState(src, &stageInventory{}, j.Old.PayloadHash); err != nil {
+		return err
+	}
+	if err = copyManifest(src, dir, name); err != nil {
+		return err
+	}
+	return readVerifiedState(saved, &stageInventory{}, j.Old.PayloadHash)
+}
+
+// После подтверждения каждый шаг можно повторить по журналу до его удаления.
+func (u updater) commitConfirmed(j journal, target install.Record, manifest string) error {
+	root := j.Old.Root
+	if err := j.preserveManifest(); err != nil {
+		return err
+	}
+	if err := writeState(root, "installed-proof.json", j.Proof); err != nil {
+		return err
+	}
+	if err := copyManifest(manifest, root, "payload.json"); err != nil {
+		return err
+	}
+	if err := u.boundary("payload"); err != nil {
+		return err
+	}
+	if err := writeState(root, "install.json", target); err != nil {
+		return err
+	}
+	if err := u.boundary("record"); err != nil {
+		return err
+	}
+	if err := u.registration(j.Old, target, true); err != nil {
+		return err
+	}
+	return u.boundary("registration")
 }

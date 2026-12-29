@@ -11,7 +11,6 @@ export function initGlass({ Field, settings: settingsState, scape: soundscape, o
   // Размеры модели заданы в CSS-пикселях, а плотность осадков нормирована на 1920×1080. Перевод миллиметров в пиксели — условная визуальная шкала 96 dpi, не измерение физического экрана.
   const AREA = 1920 * 1080;
   const MM = 3.78;  // Условное число CSS-пикселей в миллиметре при 96 dpi.
-  const SIZE = { low: 1280, balanced: 1920, high: 3840 };
   const HS = 10;           // Высота делится на HS перед записью, чтобы помещаться в 8-битную текстуру.
   const R_MAX = 4.5 * MM;
 
@@ -743,7 +742,6 @@ void main() {
       unit = w / window.innerWidth;
       makeTargets();
     },
-    maxWidth: () => SIZE[set.quality] || SIZE.balanced,
     busy: () => true,
     compose,
     release() {
@@ -759,9 +757,6 @@ void main() {
       W = H = 0;
     },
   };
-
-  // Размер холста резервируется заранее, чтобы включение стекла не очищало кадр изменением геометрии.
-  if (Field.reserveFor) Field.reserveFor(pass.maxWidth);
 
   // Подключение и отключение прохода
 

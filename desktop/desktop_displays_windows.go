@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"unsafe"
@@ -21,20 +20,8 @@ var enumDisplayDevices = user32.NewProc("EnumDisplayDevicesW")
 var displayConfigSizes = user32.NewProc("GetDisplayConfigBufferSizes")
 var queryDisplayConfig = user32.NewProc("QueryDisplayConfig")
 var displayConfigInfo = user32.NewProc("DisplayConfigGetDeviceInfo")
-var getMonitorDPI = windows.NewLazySystemDLL("shcore.dll").NewProc("GetDpiForMonitor")
 
 const baseWindowsDPI = 96
-
-func (target displayTarget) dpi() uint32 {
-	if runtime.GOARCH != "amd64" {
-		return 0
-	}
-	var x, y uint32
-	if status, _, _ := getMonitorDPI.Call(target.Handle, 0, uintptr(unsafe.Pointer(&x)), uintptr(unsafe.Pointer(&y))); int32(status) != 0 {
-		return 0
-	}
-	return x
-}
 
 type displayDevice struct {
 	Size  uint32

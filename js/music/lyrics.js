@@ -23,7 +23,7 @@ import { clamp, smooth } from '../core/math.js';
 
     const lyr = {
       stage: $('lyricsStage'), box: $('lyrics'),
-      lines: [], key: '', token: 0, status: 'idle',
+      lines: [], key: '', shiftKey: '', request: null, status: 'idle',
       index: -2, past: null, cur: null, next: null, blockH: 0,
       base: new Spring(0, 1, 0.6), baseSet: false, lastY: -1, focusBase: 0, focusAt: -1e9,
       lift: new Spring(0, 1, 1.1), liftPx: -1,
@@ -59,15 +59,17 @@ import { clamp, smooth } from '../core/math.js';
 
     let lyricRetryAt = 0;
     // Выполняет один запрос с ограниченным ожиданием; Retry-After блокирует последующие обращения между песнями. Ошибки сервиса не считаются отсутствием текста.
-    async function lrclib(path, query) {
+    async function lrclib(path, query, signal) {
+      signal.throwIfAborted();
       if (Date.now() < lyricRetryAt) throw new Error('lyrics retry later');
       const ac = new AbortController();
       const t = setTimeout(() => ac.abort(), 7000);
       try {
         const r = await fetch(`${LRCLIB}/${path}?${new URLSearchParams(query)}`, {
-          signal: ac.signal,
+          signal: AbortSignal.any([signal, ac.signal]),
           headers: lyr.noHeader ? {} : { 'Lrclib-Client': 'Day on Display wallpaper' },
         });
+        signal.throwIfAborted();
         if (r.status === 404) return path === 'search' ? [] : null;
         if (r.status === 429 || r.status === 503) {
           const after = r.headers.get('Retry-After');
@@ -80,9 +82,9 @@ import { clamp, smooth } from '../core/math.js';
         return await r.json();
       } catch (err) {
         // После TypeError один раз повторяем запрос без идентифицирующего заголовка.
-        if (!lyr.noHeader && err.name === 'TypeError') {
+        if (!signal.aborted && !lyr.noHeader && err.name === 'TypeError') {
           lyr.noHeader = true;
-          return lrclib(path, query);
+          return lrclib(path, query, signal);
         }
         throw err;
       } finally {
@@ -101,12 +103,12 @@ import { clamp, smooth } from '../core/math.js';
     }
 
     // Поиск использует снимок трека: точное сопоставление сменяется нормализованным поиском без чтения изменившегося media после await.
-    async function findLyrics(track) {
+    async function findLyrics(track, signal) {
       const dur = track.duration;
       if (dur >= 1 && dur <= 3600 && track.album && track.artist) {
         const exact = await lrclib('get', {
           track_name: track.title, artist_name: track.artist, album_name: track.album, duration: Math.round(dur),
-        });
+        }, signal);
         if (exact && exact.instrumental) return null;
         if (exact && typeof exact.syncedLyrics === 'string' && exact.syncedLyrics) return exact.syncedLyrics;
       }
@@ -115,7 +117,7 @@ import { clamp, smooth } from '../core/math.js';
       if (dash) tries.push([cleanTitle(dash[2]), cleanArtist(dash[1])]);
       for (const [title, artist] of tries) {
         if (!title) continue;
-        const list = await lrclib('search', artist ? { track_name: title, artist_name: artist } : { q: title });
+        const list = await lrclib('search', artist ? { track_name: title, artist_name: artist } : { q: title }, signal);
         const lrc = pickSynced(list, dur);
         if (lrc) return lrc;
       }
@@ -155,38 +157,49 @@ import { clamp, smooth } from '../core/math.js';
       emit('lyrics');
     }
 
-    // Обновляет состояние и кэш только если token и ключ трека всё ещё актуальны. Пустой источник сбрасывает текст; ошибка сети не сохраняется как постоянное отсутствие песни.
+    // В поиске участвуют альбом и длительность. Ручная поправка остаётся на прежнем ключе песни.
+    const lookupKey = () => JSON.stringify([media.artist, media.title, media.album || '', media.duration || 0]);
     async function loadLyrics(force) {
-      const key = `${media.artist}|${media.title}`.toLowerCase();
+      const key = lookupKey();
       if (!force && key === lyr.key) return;
       lyr.key = key;
-      shift.off = shiftRead(key);
+      lyr.request?.abort();
+      lyr.request = null;
+      lyr.shiftKey = trackKey();
+      shift.off = shiftRead(lyr.shiftKey);
       renderShift(false);
-      const token = ++lyr.token;
+      lyr.lastError = '';
       if (settings.lyrics === 'off' || !media.title) {
         setLyrics([], 'idle');
         return;
       }
-      lyr.lastError = '';
       setLyrics([], 'loading');
       let lrc = lyr.demo ? lyr.demo(media.title) : cacheRead(key);
       if (lrc === undefined) {
-        // Короткая задержка даёт плееру время сообщить длительность; перед сетью повторно проверяется владелец запроса.
+        const request = lyr.request = new AbortController();
+        const source = player.desktopTrackToken();
+        const checkRequest = () => {
+          if (request.signal.aborted) return false;
+          if (settings.lyrics !== 'off' && source === player.desktopTrackToken() && key === lookupKey()) return true;
+          // Плеер уже сменил трек, но мог ещё не вызвать syncTrack. При возврате нужен новый поиск.
+          lyr.key = '';
+          lyr.request = null;
+          return false;
+        };
         await new Promise((r) => setTimeout(r, 700));
-        if (token !== lyr.token || key !== trackKey()) return;
+        if (!checkRequest()) return;
         try {
-          lrc = await findLyrics({ ...media });
-          if (token !== lyr.token || key !== trackKey()) return;
+          lrc = await findLyrics({ ...media }, request.signal);
+          if (!checkRequest()) return;
           cacheWrite(key, lrc);
         } catch (err) {
           // При отказе сети не записываем отрицательный кэш и не уничтожаем состояние более нового трека.
-          if (token === lyr.token && key === trackKey()) {
+          if (checkRequest()) {
             lyr.lastError = String(err && err.message || err);
             setLyrics([], 'unreachable');
           }
           return;
         }
-        if (token !== lyr.token || key !== trackKey()) return;
       }
       const lines = lrc ? parseLRC(lrc) : [];
       if (lines.some((l) => BANGLA.test(l.text))) addFontCSS(BANGLA_CSS);
@@ -338,7 +351,7 @@ import { clamp, smooth } from '../core/math.js';
       const off = clamp(Math.round(v * 2) / 2, -15, 15);
       if (off === shift.off || !lyr.key) return;
       shift.off = off;
-      shiftWrite(lyr.key, off);
+      shiftWrite(lyr.shiftKey, off);
       renderShift(true);
       emit('lyricsShift');
     }
@@ -467,14 +480,15 @@ import { clamp, smooth } from '../core/math.js';
         const token = player.desktopTrackToken();
         const changed = token !== desktopTrackToken;
         desktopTrackToken = token;
-        if (changed || trackKey() !== lyr.key) loadLyrics(changed);
+        if (changed || lookupKey() !== lyr.key) loadLyrics(changed);
       },
       invalidatePosition() { lyr.focusAt = -1e9; },
       setDemo(fn) { lyr.demo = fn; },
       applySettings(key) {
         if (key === 'lyricsBright' && lyr.cur) layoutLines();
         if (key === 'lyricsWeight' || key === 'lyrics' || key === 'lyricsSize' || key === 'font') lyr.index = -2;
-        if (key === 'lyrics' && (lyr.status === 'idle' || lyr.status === 'unreachable')) loadLyrics(true);
+        if (settings.lyrics === 'off' ? lyr.status !== 'idle' :
+          media.title && (lyr.status === 'idle' || (key === 'lyrics' && lyr.status === 'unreachable'))) loadLyrics(true);
         lyr.focusAt = -1e9;
       },
       layoutInCard(parent, opacity, x, y) {

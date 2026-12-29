@@ -147,36 +147,39 @@ async function recoverImport(root, storage, mark, measure) {
       mark?.('Открываю IndexedDB и читаю журнал профиля');
       journal = (await durable.get([journalKey]))[journalKey];
       mark?.('Журнал профиля прочитан из IndexedDB');
-      readableJournal = legacy === null && (!journal ? marker === null :
-        ['prepared', 'staged', 'committed'].includes(journal.phase) && marker === `done:${journal.id}`);
     }
     catch (error) {
       mark?.('Ошибка чтения журнала IndexedDB', error?.message ?? error);
       if (marker?.startsWith('pending:')) throw error;
       return legacy === null ? '' : 'backup.failed';
     }
-    if (journal && (typeof journal.id !== 'string' || !journal.id)) throw Error('Invalid profile import journal');
-    if (marker?.startsWith('pending:') && marker !== `pending:${journal?.id}`) {
-      // Маркер успел записаться, новый журнал ещё не зафиксирован.
-      if (journal) storage.setItem(pendingKey, `done:${journal.id}`);
-      else storage.removeItem(pendingKey);
-      return 'backup.failed';
+    if (journal && (typeof journal.id !== 'string' || !journal.id ||
+      !['prepared', 'staged', 'committed'].includes(journal.phase))) throw Error('Invalid profile import journal');
+    const finish = (status, settled = true) => {
+      // IndexedDB может пережить выключение раньше, чем местное зеркало.
+      // Журнал остаётся до следующего импорта. Маркер виден только после согласования.
+      const done = journal ? `done:${journal.id}` : null;
+      if (done === null) storage.removeItem(pendingKey);
+      else storage.setItem(pendingKey, done);
+      if (storage.getItem(pendingKey) !== done) throw Error('Profile marker not saved');
+      readableJournal = settled;
+      return status;
+    };
+    if (marker?.startsWith('pending:') && (!journal || marker !== `pending:${journal.id}`)) {
+      // Новый журнал не записан. Подтверждаем прежний маркер, не повторяя старый импорт.
+      return finish('backup.failed', legacy === null);
     }
     if (!journal || marker === `done:${journal.id}`) {
-      if (legacy === null) return '';
+      if (legacy === null) {
+        readableJournal = !!journal || marker === null;
+        return '';
+      }
       root.sessionStorage.removeItem(pendingKey);
       try { journal = await stageImport(root, storage, durable, JSON.stringify(parseProfile(legacy))); }
       catch (_) {
         return 'backup.failed';
       }
     } else if (legacy !== null) root.sessionStorage.removeItem(pendingKey);
-
-    const finish = status => {
-      // IndexedDB может пережить выключение раньше, чем местное зеркало.
-      // Журнал остаётся до следующего импорта. Маркер виден только после согласования.
-      storage.setItem(pendingKey, `done:${journal.id}`);
-      return status;
-    };
     const profile = parseProfile(journal.text);
     const { values } = profile;
     // В журнал попадает итог с местными параметрами. При повторе после сбоя
@@ -205,7 +208,6 @@ async function recoverImport(root, storage, mark, measure) {
       writeLocal(storage, previous);
       return finish('backup.failed');
     }
-    if (journal.phase !== 'staged') throw Error('Invalid profile import journal');
     const previous = next.map(([key]) => [key, storage.getItem(key)]);
     try { await durable.put({ [journalKey]: { ...journal, phase: 'prepared', previous } }); }
     catch (_) { return finish('backup.failed'); }
@@ -237,6 +239,7 @@ export function applyPendingProfile(root, mark, measure) {
   }
   return Promise.resolve().then(() => withImportLock(root, () => recoverImport(root, storage, mark, measure), mark))
     .catch(error => {
+      readableJournal = false;
       mark?.('Восстановление профиля остановлено', error?.message ?? error);
       return 'backup.recoveryBlocked';
     });

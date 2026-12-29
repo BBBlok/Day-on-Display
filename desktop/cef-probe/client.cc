@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <sstream>
@@ -21,6 +22,7 @@
 #include "include/cef_image.h"
 #include "include/cef_keyboard_handler.h"
 #include "include/cef_parser.h"
+#include "include/cef_request_context.h"
 #include "include/cef_resource_handler.h"
 #include "include/cef_sandbox_win.h"
 #include "include/cef_scheme.h"
@@ -41,7 +43,7 @@ constexpr char kPage[] = "https://day-on-display.invalid/index.html";
 constexpr char kFullPage[] = "https://day-on-display.invalid/index.html?dod-host=1";
 constexpr char kControlPage[] = "https://day-on-display.invalid/controls/index.html";
 constexpr char kEditorPage[] = "https://day-on-display.invalid/editor/tasks-editor.html";
-enum class Role { Prototype, Scene, Panel, Editor };
+enum class Role { Prototype, Scene, Panel, Editor, Windows };
 
 constexpr cef_color_t EditorBackground(bool light) {
   return light ? CefColorSetARGB(255, 232, 238, 236) : CefColorSetARGB(255, 16, 22, 27);
@@ -229,9 +231,10 @@ class ProbeClient : public CefClient, public CefLifeSpanHandler, public CefLoadH
                     public CefRequestHandler, public CefDownloadHandler, public CefDevToolsMessageObserver,
                     public CefMessageRouterBrowserSide::Handler {
  public:
-  ProbeClient(Transfer channel, std::string fault, Role role)
+  ProbeClient(Transfer channel, std::string fault, Role role, std::function<void()> closed)
       : channel_(channel), fault_(std::move(fault)), page_(Page(role)),
-        full_(role == Role::Scene), control_(role == Role::Panel), editor_(role == Role::Editor) {}
+        full_(role == Role::Scene), control_(role == Role::Panel), editor_(role == Role::Editor),
+        closed_(std::move(closed)) {}
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
@@ -286,7 +289,7 @@ class ProbeClient : public CefClient, public CefLifeSpanHandler, public CefLoadH
     router_ = nullptr;
     browser_ = nullptr;
     channel_.Report("closed");
-    CefQuitMessageLoop();
+    closed_();
   }
 
   void CaptureEditorFrame(CefRefPtr<CefBrowserHost> host) {
@@ -462,7 +465,8 @@ class ProbeClient : public CefClient, public CefLifeSpanHandler, public CefLoadH
         constexpr std::string_view save_prefix = "tasks.save ";
         if (raw.starts_with(save_prefix)) {
           const auto body = raw.substr(save_prefix.size());
-          if (body.size() > 2 * 1024 * 1024) {
+          // До 15 дополнительных цифр ревизии. Точный размер проверяет Go.
+          if (body.size() > 2 * 1024 * 1024 + 15) {
             callback->Failure(413, "body_too_large");
           } else if (pending_.size() < 4 && body.starts_with('{') && body.ends_with('}') &&
                      body.find_first_of("\r\n") == std::string::npos) {
@@ -551,16 +555,16 @@ class ProbeClient : public CefClient, public CefLifeSpanHandler, public CefLoadH
     pending_.erase(id);
   }
 
-  void Command(const std::string& line) {
-    std::istringstream fields(line);
-    int version;
-    uintptr_t generation;
-    std::string type;
-    if (!(fields >> version >> generation >> type) || version != 1 || generation != channel_.generation) return;
+  void Close() {
+    if (closing_) return;
+    channel_.Report("close-accepted");
+    closing_ = true;
+    if (browser_) browser_->GetHost()->CloseBrowser(true);
+  }
+
+  void Command(const std::string& type, std::istringstream& fields) {
     if (type == "close" && (fields >> std::ws).eof()) {
-      channel_.Report("close-accepted");
-      closing_ = true;
-      if (browser_) browser_->GetHost()->CloseBrowser(true);
+      Close();
       return;
     }
     if (!browser_ || closing_) return;
@@ -1039,6 +1043,7 @@ document.querySelector('.ne-confirm[open] button[value=cancel]')?.click();
   const std::string fault_;
   const std::string page_;
   const bool full_, control_, editor_;
+  const std::function<void()> closed_;
   std::map<int64_t, CefRefPtr<CefMessageRouterBrowserSide::Callback>> pending_;
   CefRefPtr<CefBrowser> browser_;
   CefRefPtr<CefMessageRouterBrowserSide> router_;
@@ -1048,58 +1053,25 @@ document.querySelector('.ne-confirm[open] button[value=cancel]')?.click();
   IMPLEMENT_REFCOUNTING(ProbeClient);
 };
 
-class CommandTask : public CefTask {
- public:
-  CommandTask(CefRefPtr<ProbeClient> client, std::string frame) : client_(client), frame_(std::move(frame)) {}
-  void Execute() override { client_->Command(frame_); }
-
- private:
-  CefRefPtr<ProbeClient> client_;
-  std::string frame_;
-  IMPLEMENT_REFCOUNTING(CommandTask);
-};
-
-void ReadCommands(std::stop_token stop, HANDLE input, CefRefPtr<ProbeClient> client, uintptr_t generation) {
-  std::string frame;
-  while (!stop.stop_requested()) {
-    DWORD available;
-    if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) break;
-    if (!available) {
-      Sleep(15);
-      continue;
-    }
-    char buffer[256];
-    DWORD read;
-    if (!ReadFile(input, buffer, (std::min)(available, static_cast<DWORD>(sizeof(buffer))), &read, nullptr)) break;
-    for (DWORD i = 0; i < read; ++i) {
-      const char byte = buffer[i];
-      if (byte == '\n') {
-        CefPostTask(TID_UI, new CommandTask(client, std::move(frame)));
-        frame.clear();
-      } else {
-        if (frame.size() >= kMaxFrame || static_cast<unsigned char>(byte) < 32) return;
-        frame.push_back(byte);
-      }
-    }
-  }
-  if (!stop.stop_requested()) CefPostTask(TID_UI, new CommandTask(client, "1 " + std::to_string(generation) + " close"));
-}
-
 class ProbeApp : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler {
  public:
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
   CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
 
-  void Configure(HWND parent, Transfer channel, CefRefPtr<ProbeClient> client, std::filesystem::path assets,
-                 Role role, bool disable_webgl, bool editor_light, bool no_log) {
+  void Configure(HWND parent, HANDLE input, Transfer channel, std::filesystem::path assets,
+                 Role role, std::string fault, bool no_log) {
     parent_ = parent;
+    input_ = input;
     channel_ = channel;
-    client_ = client;
     assets_ = std::move(assets);
     role_ = role;
-    disable_webgl_ = disable_webgl;
-    editor_light_ = editor_light;
+    fault_ = std::move(fault);
     no_log_ = no_log;
+  }
+
+  void StopReader() {
+    reader_.request_stop();
+    if (reader_.joinable()) reader_.join();
   }
 
   void OnBeforeCommandLineProcessing(const CefString&, CefRefPtr<CefCommandLine> command) override {
@@ -1112,28 +1084,14 @@ class ProbeApp : public CefApp, public CefBrowserProcessHandler, public CefRende
   void OnContextInitialized() override {
     channel_.StartupMark("context", StartupClock::now());
     channel_.Report("context");
-    RECT bounds{};
-    if (!GetClientRect(parent_, &bounds) || !CefRegisterSchemeHandlerFactory("https", kHost, new Assets(assets_, role_))) {
+    if (role_ != Role::Windows && !Open(channel_, role_, parent_, assets_, false, fault_)) {
       channel_.Report("startup-failed");
       CefQuitMessageLoop();
       return;
     }
-    CefWindowInfo info;
-    info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-    info.SetAsChild(parent_, CefRect(0, 0, bounds.right, bounds.bottom));
-    if (role_ == Role::Panel) info.style &= ~WS_VISIBLE;
-    CefBrowserSettings settings;
-    settings.background_color = CefColorSetARGB(255, 23, 42, 69);
-    if (role_ == Role::Editor) {
-      settings.background_color = EditorBackground(editor_light_);
-    }
-    if (disable_webgl_) settings.webgl = STATE_DISABLED;
-    if (!CefBrowserHost::CreateBrowser(info, client_, Page(role_), settings, nullptr, nullptr)) {
-      channel_.Report("startup-failed");
-      CefQuitMessageLoop();
-      return;
-    }
-    channel_.Report("browser-requested");
+    // До готовности CEF команды остаются в pipe. Порядок open, size и close
+    // определяет один читатель, все обращения к браузерам идут на UI-потоке.
+    reader_ = std::jthread([this](std::stop_token stop) { ReadCommands(stop); });
   }
 
   void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) override {
@@ -1172,14 +1130,138 @@ class ProbeApp : public CefApp, public CefBrowserProcessHandler, public CefRende
   }
 
  private:
+  struct Window {
+    Role role;
+    CefRefPtr<ProbeClient> client;
+  };
+
+  bool Open(Transfer channel, Role role, HWND parent, const std::filesystem::path& assets,
+            bool light, const std::string& fault) {
+    RECT bounds{};
+    if (!GetClientRect(parent, &bounds)) return false;
+    // Редактор сохраняет прежний профиль с IndexedDB. Панель получает свой
+    // непостоянный контекст и отдельную опись ресурсов даже при общем origin.
+    auto context = role == Role::Panel
+        ? CefRequestContext::CreateContext(CefRequestContextSettings{}, nullptr)
+        : CefRequestContext::GetGlobalContext();
+    if (!context) return false;
+    // Глобальный контекст переживает закрытие редактора, пока открыта панель.
+    // Его фабрика не хранит ссылок на конкретное окно или поколение.
+    if (role != Role::Editor || !editor_assets_registered_) {
+      if (!context->RegisterSchemeHandlerFactory("https", kHost, new Assets(assets, role))) return false;
+      if (role == Role::Editor) editor_assets_registered_ = true;
+    }
+    CefWindowInfo info;
+    info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+    info.SetAsChild(parent, CefRect(0, 0, bounds.right, bounds.bottom));
+    if (role == Role::Panel) info.style &= ~WS_VISIBLE;
+    CefBrowserSettings settings;
+    settings.background_color = role == Role::Editor ? EditorBackground(light) : CefColorSetARGB(255, 23, 42, 69);
+    if (fault == "2d") settings.webgl = STATE_DISABLED;
+    CefRefPtr<ProbeClient> client = new ProbeClient(channel, fault, role, [this, generation = channel.generation] {
+      windows_.erase(generation);
+      if (windows_.empty() && (role_ != Role::Windows || quitting_)) CefQuitMessageLoop();
+    });
+    if (!CefBrowserHost::CreateBrowser(info, client, Page(role), settings, nullptr, context)) return false;
+    windows_.emplace(channel.generation, Window{role, client});
+    channel.Report("browser-requested");
+    return true;
+  }
+
+  bool OpenWindow(Transfer channel, std::istringstream& fields) {
+    std::string name, handle, light, fault;
+    uintptr_t parent;
+    if (!(fields >> name >> handle >> light) || !Number(handle, parent) || !parent ||
+        (light != "0" && light != "1")) return false;
+    if (!(fields >> std::ws).eof() &&
+        (!kProbeBuild || !(fields >> fault) || !(fields >> std::ws).eof())) return false;
+    Role role;
+    if (name == "editor") role = Role::Editor;
+    else if (name == "controls") role = Role::Panel;
+    else return false;
+    for (const auto& entry : windows_) {
+      if (entry.second.role == role) return false;
+    }
+    return Open(channel, role, reinterpret_cast<HWND>(parent), assets_ / name, light == "1", fault);
+  }
+
+  void Command(std::string frame) {
+    std::istringstream fields(std::move(frame));
+    int version;
+    uintptr_t generation;
+    std::string type;
+    if (!(fields >> version >> generation >> type) || version != 1 || !generation) return;
+    if (role_ == Role::Windows && generation == channel_.generation) {
+      if (type != "close" || !(fields >> std::ws).eof() || quitting_) return;
+      quitting_ = true;
+      channel_.Report("close-accepted");
+      if (windows_.empty()) {
+        CefQuitMessageLoop();
+      } else {
+        // При обрыве pipe могут остаться открытые окна. Обработчик закрытия
+        // удаляет их из исходной таблицы независимо от порядка выхода.
+        const auto windows = windows_;
+        for (const auto& entry : windows) entry.second.client->Close();
+      }
+      return;
+    }
+    if (quitting_) return;
+    const auto it = windows_.find(generation);
+    if (it != windows_.end()) {
+      it->second.client->Command(type, fields);
+    } else if (role_ == Role::Windows && type == "open") {
+      const Transfer channel{channel_.output, generation};
+      if (!OpenWindow(channel, fields)) {
+        channel.Report("startup-failed");
+        channel.Report("closed");
+      }
+    }
+  }
+
+  void ReadCommands(std::stop_token stop) {
+    auto post = [this](std::string frame) {
+      CefPostTask(TID_UI, base::BindOnce(&ProbeApp::Command, CefRefPtr<ProbeApp>(this), std::move(frame)));
+    };
+    std::string frame;
+    bool discard = false;
+    while (!stop.stop_requested()) {
+      DWORD available;
+      if (!PeekNamedPipe(input_, nullptr, 0, nullptr, &available, nullptr)) break;
+      if (!available) {
+        Sleep(15);
+        continue;
+      }
+      char buffer[256];
+      DWORD read;
+      if (!ReadFile(input_, buffer, (std::min)(available, static_cast<DWORD>(sizeof(buffer))), &read, nullptr)) break;
+      for (DWORD i = 0; i < read; ++i) {
+        const char byte = buffer[i];
+        if (byte == '\n') {
+          if (!discard) post(std::move(frame));
+          frame.clear();
+          discard = false;
+        } else if (frame.size() >= kMaxFrame || static_cast<unsigned char>(byte) < 32) {
+          // Повреждённая команда не должна остановить чтение для обоих окон.
+          discard = true;
+        } else if (!discard) {
+          frame.push_back(byte);
+        }
+      }
+    }
+    if (!stop.stop_requested()) post("1 " + std::to_string(channel_.generation) + " close");
+  }
+
   HWND parent_{};
+  HANDLE input_{};
   Transfer channel_{};
-  CefRefPtr<ProbeClient> client_;
   std::filesystem::path assets_;
   Role role_{Role::Prototype};
-  bool disable_webgl_{};
-  bool editor_light_{};
+  std::string fault_;
   bool no_log_{};
+  bool quitting_{};
+  bool editor_assets_registered_{};
+  std::map<uintptr_t, Window> windows_;
+  std::jthread reader_;
   CefRefPtr<CefMessageRouterRendererSide> render_;
   IMPLEMENT_REFCOUNTING(ProbeApp);
 };
@@ -1231,18 +1313,14 @@ CEF_BOOTSTRAP_EXPORT int RunWinMain(HINSTANCE instance, LPTSTR, int, void* sandb
   const auto role_name = command->GetSwitchValue("dod-role");
   Role role = Role::Prototype;
   if (role_name == "wallpaper") role = Role::Scene;
-  else if (role_name == "controls") role = Role::Panel;
-  else if (role_name == "editor") role = Role::Editor;
+  else if (role_name == "windows" && generation == 1) role = Role::Windows;
   else if (!kProbeBuild || role_name != "scene") return 6;
   if (kProbeBuild && fault == "cancel") Sleep(1300); // Только стенд закрытия во время запуска.
-  CefRefPtr<ProbeClient> client = new ProbeClient(channel, fault, role);
-  const bool editor_light = command->HasSwitch("dod-editor-light");
   const bool no_log = command->HasSwitch("dod-no-log");
-  app->Configure(reinterpret_cast<HWND>(parent), channel, client, assets, role, fault == "2d", editor_light, no_log);
+  app->Configure(reinterpret_cast<HWND>(parent), read_pipe, channel, assets, role, fault, no_log);
 
   CefSettings settings;
   settings.command_line_args_disabled = true;
-  if (role == Role::Editor) settings.background_color = EditorBackground(editor_light);
   CefString(&settings.root_cache_path) = profile.wstring();
   CefString(&settings.cache_path) = (profile / L"cache").wstring();
   if (no_log) {
@@ -1257,10 +1335,8 @@ CEF_BOOTSTRAP_EXPORT int RunWinMain(HINSTANCE instance, LPTSTR, int, void* sandb
   }
   channel.StartupMark("initialize-end", StartupClock::now());
   channel.Report("init-returned");
-  {
-    std::jthread reader(ReadCommands, read_pipe, client, generation);
-    CefRunMessageLoop();
-  }
+  CefRunMessageLoop();
+  app->StopReader();
   CefShutdown();
   channel.Report("shutdown");
   CloseHandle(read_pipe);

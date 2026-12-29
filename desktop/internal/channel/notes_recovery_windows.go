@@ -99,6 +99,9 @@ func checkNotes(dir string, interactive bool, dialog func(string, uintptr) uintp
 		return notesOffline
 	}
 	plan, err := store.Recovery()
+	if errors.Is(err, notestore.ErrTooLarge) {
+		return stop(profileMessage(err).Error())
+	}
 	if errors.Is(err, notestore.ErrInvalidDocument) {
 		return stop(local(
 			"The notes backup uses an unsupported format. Keep both files and open the version that saved them.",
@@ -113,6 +116,9 @@ func checkNotes(dir string, interactive bool, dialog func(string, uintptr) uintp
 		return notesOffline
 	}
 	_, err = store.Restore(plan, !plan.Available)
+	if errors.Is(err, notestore.ErrTooLarge) {
+		return stop(profileMessage(err).Error())
+	}
 	if errors.Is(err, notestore.ErrConflict) {
 		return stop(local(
 			"The files changed. Restart Day on Display to review the latest data.",

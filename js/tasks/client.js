@@ -1,6 +1,17 @@
 import { cefCandidate } from '../core/build-target.js';
 import { createTasksHTTP } from './http.js';
 
+export const maxNotes = 499;
+export const storedNotesLimit = 500;
+
+// Старый полный список можно править и сокращать, но не пополнять.
+export function fitsNoteLimit(notes, stored) {
+  if (notes.length <= maxNotes) return true;
+  if (notes.length > storedNotesLimit || notes.length !== stored.length) return false;
+  const ids = new Set(stored.map(note => note.id));
+  return notes.every(note => ids.delete(note.id));
+}
+
 // Карточка и настройки показывают один и тот же результат последнего обращения к хранилищу.
 export function taskStatusKey({ available, state }, armed = false) {
   if (available === false) return cefCandidate ? 'unavailable' : 'fileHint';
@@ -48,6 +59,9 @@ export function createTasksClient({ getLanguage, host, transport, location = hos
     // Уведомление во время чтения может запустить следующее чтение до продолжения save.
     while (refreshing) await refreshing;
     if (writing) throw new Error('busy');
+    if (expectedRevision === state.document.revision && !fitsNoteLimit(notes, state.document.notes)) {
+      throw Object.assign(new Error('invalid_document'), { status: 400 });
+    }
     writing = true; state.status = 'saving'; state.writeError = ''; emit();
     try {
       const document = { version: 1, revision: expectedRevision, notes };

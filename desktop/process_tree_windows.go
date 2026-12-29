@@ -101,6 +101,8 @@ func roleTitle(role cefRole) string {
 	switch role {
 	case cefSceneRole:
 		return "Wallpaper"
+	case cefWindowsRole:
+		return "Controls + Editor"
 	case cefPanelRole:
 		return "Controls"
 	case cefEditorRole:
